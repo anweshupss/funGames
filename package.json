@@ -1,0 +1,8 @@
+{
+  "name": "game-night",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node tests/run-all.js"
+  }
+}
