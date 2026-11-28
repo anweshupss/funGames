@@ -43,3 +43,9 @@ assert.deepEqual(legalCards(['5H', 'KH', '2S'], [{ u: 'x', c: '9H' }], { trump: 
 assert.deepEqual(legalCards(['5H', '2S', '3D'], [{ u: 'x', c: '9C' }], { trump: 'S', mode: 'beat' }), ['2S']);
 assert.deepEqual(legalCards(['5H', '2S', '3D'], [{ u: 'x', c: '9C' }, { u: 'y', c: 'AS' }], { trump: 'S', mode: 'beat' }).sort(), ['2S', '3D', '5H'].sort());
 console.log('trick games ok');
+// Default Call Break scoring: call 3, make 5 = +3.2 (the strict Call Bridge rule is opt-in)
+{
+  const s = CB.setup(['a', 'b', 'c', 'd'], {});
+  assert.equal(s.strict, false);
+  assert.equal(CB.setup(['a', 'b', 'c', 'd'], { strict: true }).strict, true);
+}

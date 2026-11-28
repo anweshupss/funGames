@@ -1,6 +1,7 @@
 // Back ends with one API: Firebase Realtime Database (online play) and a
 // localStorage demo (several tabs on one device). Paths and the chat message
-// shape match database.rules.json: everything lives under rooms/<code>.
+// shape match database.rules.json: rooms live under rooms/<code>, and each
+// player's own profile and game history under users/<uid> (only they can read it).
 import { FIREBASE_CONFIG, FIREBASE_SDK_VERSION } from './config.js';
 
 const params = new URLSearchParams(location.search);
@@ -17,6 +18,10 @@ export async function createNet() {
 
 export function friendlyError(e) {
   const msg = String(e?.message || e);
+  if (/popup-blocked/i.test(msg)) return 'The browser blocked the Google window. Allow pop-ups for this site and try again.';
+  if (/popup-closed-by-user|cancelled-popup-request|user-cancelled/i.test(msg)) return 'Sign-in cancelled.';
+  if (/operation-not-supported-in-this-environment|web-storage-unsupported/i.test(msg)) return 'Google sign-in can’t open here. Open the site in Chrome or Safari and sign in there; the installed app shares it.';
+  if (/network-request-failed/i.test(msg)) return 'No connection. Check the internet and try again.';
   if (/admin-restricted|operation-not-allowed/i.test(msg))
     return 'Anonymous sign-in is switched off. In Firebase: Authentication → Sign-in method → Anonymous → Enable.';
   if (/api-key-not-valid|invalid-api-key/i.test(msg)) return 'The Firebase apiKey in js/config.js is not valid.';
@@ -43,8 +48,12 @@ class FirebaseNet {
     const name = params.get('as') ? 'player-' + params.get('as') : undefined;
     const app = name ? A.initializeApp(FIREBASE_CONFIG, name) : A.initializeApp(FIREBASE_CONFIG);
     const auth = U.getAuth(app);
-    const cred = await U.signInAnonymously(auth);
-    const net = new FirebaseNet(D, D.getDatabase(app), cred.user.uid);
+    // Keep whoever is already signed in on this device (Google or guest); otherwise start as a guest.
+    if (auth.authStateReady) await auth.authStateReady();
+    else await new Promise((res) => { const off = U.onAuthStateChanged(auth, () => { off(); res(); }); });
+    const user = auth.currentUser || (await U.signInAnonymously(auth)).user;
+    const net = new FirebaseNet(D, D.getDatabase(app), user.uid);
+    net.U = U; net.auth = auth;
     D.onValue(D.ref(net.db, '.info/serverTimeOffset'), (s) => { net.offset = s.val() || 0; });
     D.onValue(D.ref(net.db, '.info/connected'), (s) => {
       net.connected = !!s.val();
@@ -64,6 +73,31 @@ class FirebaseNet {
     return this.D.onValue(q, (snap) => cb(snap.val()), (err) => console.warn('sub', path, err));
   }
   async get(path) { return (await this.D.get(this.r(path))).val(); }
+  async getLast(path, n) { return (await this.D.get(this.D.query(this.r(path), this.D.limitToLast(n)))).val(); }
+  user() {
+    const u = this.auth.currentUser;
+    return u ? { uid: u.uid, guest: u.isAnonymous, name: u.displayName || '', email: u.email || u.providerData?.[0]?.email || '', photo: u.photoURL || u.providerData?.[0]?.photoURL || '' } : null;
+  }
+  // Upgrades the guest account to a Google account (same uid, so rooms and history carry over).
+  // If that Google account was used before, switches to it instead: { switched: true } means reload.
+  async googleSignIn() {
+    const U = this.U, provider = new U.GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+    const cur = this.auth.currentUser;
+    try {
+      if (cur && cur.isAnonymous) { await U.linkWithPopup(cur, provider); return { switched: false }; }
+      const r = await U.signInWithPopup(this.auth, provider);
+      return { switched: r.user.uid !== this.uid };
+    } catch (e) {
+      if (/credential-already-in-use|email-already-in-use/.test(e?.code || '')) {
+        const cred = U.GoogleAuthProvider.credentialFromError(e);
+        if (cred) { await U.signInWithCredential(this.auth, cred); return { switched: true }; }
+      }
+      if (/operation-not-allowed|admin-restricted/.test(e?.code || '')) throw new Error('Google sign-in is switched off. In Firebase: Authentication → Sign-in method → Google → Enable.');
+      throw e;
+    }
+  }
+  async signOut() { await this.U.signOut(this.auth); }
   set(path, v) { return this.D.set(this.r(path), v); }
   update(path, v) { return this.D.update(this.r(path), v); }
   push(path, v) { return this.D.push(this.r(path), v); }
@@ -145,6 +179,10 @@ class DemoNet {
     return () => this.subs.delete(s);
   }
   async get(path) { return getAt(this._load(), path); }
+  async getLast(path, n) { const v = getAt(this._load(), path); return v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).slice(-n)) : v; }
+  user() { return { uid: this.uid, guest: true, demo: true, name: '', email: '', photo: '' }; }
+  async googleSignIn() { throw new Error('Google sign-in works on your online site, not in demo mode.'); }
+  async signOut() {}
   async set(path, v) { this._write(path, v); }
   async update(path, obj) {
     const db = this._load();

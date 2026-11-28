@@ -1,6 +1,6 @@
 // Service worker: makes the app installable and loads fresh files when online,
 // falling back to the cached copy when offline.
-const CACHE = 'game-night-v4';
+const CACHE = 'game-night-v5';
 const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'manifest.webmanifest', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {

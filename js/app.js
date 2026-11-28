@@ -6,7 +6,7 @@ import { CATALOG, GROUPS, loadGame, defaultOpts } from './games/catalog.js';
 import { sfx, celebrate, floatEmoji, dieEl } from './fx.js';
 
 const app = document.getElementById('app');
-const DEF = { theme: 'light', sound: true, chess: '2d', table: 'green' };
+const DEF = { theme: 'light', sound: true, table: 'green' };
 let prefs = { ...DEF };
 let net = null;
 const R = {
@@ -15,6 +15,7 @@ const R = {
   stateCache: { seq: -1, n: -1, s: null },
 };
 window.__gn = R; // handy for debugging and tests
+Object.defineProperty(window, "__net", { get: () => net });
 window.__gnMove = (a, o) => doMove(a, o);
 
 // ───────────── prefs & profile ─────────────
@@ -40,6 +41,63 @@ function applyPrefs() {
 matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyPrefs);
 const profileReady = () => !!(prefs.name && prefs.av);
 
+// ───────────── account: Google sign-in, cloud profile, game history ─────────────
+// Signed in with Google, your name and picture follow you to every device and each finished
+// game is saved under users/<uid>/history (only you can read it).
+const acct = () => net?.user?.() || { guest: true };
+const signedIn = () => { const u = acct(); return !!u && !u.guest; };
+async function syncProfile() {
+  if (!signedIn()) return;
+  try {
+    const p = await net.get(`users/${net.uid}/profile`);
+    if (p?.name && p?.av) { prefs.name = p.name; prefs.av = p.av; savePrefs(); }
+    else if (prefs.name && prefs.av) await pushProfile();
+  } catch (e) { console.warn('profile sync', e); }
+}
+async function pushProfile() {
+  const u = acct();
+  if (!prefs.name || !prefs.av) return;
+  try { await net.update(`users/${net.uid}/profile`, { name: prefs.name, av: prefs.av, email: u.email || null, google: !u.guest, updated: net.ts() }); }
+  catch (e) { if (signedIn()) toast(friendlyError(e), 'err'); }
+}
+async function googleSignIn() {
+  try {
+    const r = await net.googleSignIn();
+    if (r.switched) { toast('Signed in. Loading your profile…'); setTimeout(() => location.reload(), 600); return; }
+    await syncProfile();
+    await pushProfile();
+    toast('Signed in with Google ✓');
+    route();
+  } catch (e) { console.warn(e); toast(friendlyError(e), 'err'); }
+}
+async function signOutGoogle() {
+  if (!(await confirmBox('Sign out of Google on this device? Your games stay saved in your account.', 'Sign out', 'red'))) return;
+  try { await net.signOut(); } catch (e) { toast(friendlyError(e), 'err'); return; }
+  location.reload();
+}
+// One entry per finished game, keyed by start time so the list sorts by date.
+function recordHistory(res) {
+  const g = R.game;
+  if (!g || !g.players.includes(net.uid)) return;
+  const sc = res.scores || null;
+  let rank = null;
+  if (sc && typeof sc[net.uid] === 'number') {
+    const vals = Object.values(sc).filter((v) => typeof v === 'number');
+    rank = 1 + vals.filter((v) => (res.low ? v < sc[net.uid] : v > sc[net.uid])).length;
+  }
+  const entry = {
+    g: g.id, name: CATALOG[g.id]?.name || g.id, room: R.code, start: typeof g.started === 'number' ? g.started : null, at: net.ts(),
+    players: g.players.map((u) => (u === net.uid ? prefs.name : nameOf(u))).slice(0, 12),
+    winners: (res.winners || []).map((u) => (u === net.uid ? prefs.name : nameOf(u))),
+    won: (res.winners || []).includes(net.uid), draw: !(res.winners || []).length,
+    score: sc && sc[net.uid] != null ? String(sc[net.uid]) : null, rank, of: g.players.length,
+    sub: res.sub ? String(res.sub).slice(0, 60) : null, mode: g.opts?.mode || null,
+  };
+  const key = `${String(g.started || Date.now()).padStart(13, '0')}-${R.code}-${g.n}`;
+  // (small random delay: the one-device demo keeps everything in one storage blob shared by tabs)
+  setTimeout(() => net.set(`users/${net.uid}/history/${key}`, entry).catch((e) => { if (signedIn()) toast('History not saved: ' + friendlyError(e), 'err'); }), net.mode === 'demo' ? 200 + Math.random() * 1500 : 0);
+}
+
 // ───────────── boot ─────────────
 async function boot() {
   const t0 = performance.now();
@@ -51,6 +109,7 @@ async function boot() {
     return fatal(friendlyError(e));
   }
   loadPrefs();
+  await syncProfile();
   applyPrefs();
   const left = 1100 - (performance.now() - t0);
   if (left > 0) await wait(left);
@@ -72,6 +131,7 @@ function route() {
   const q = new URLSearchParams(location.search).get('room') || new URLSearchParams(location.search).get('r');
   const code = (m?.[1] || q || '').toUpperCase();
   if (!profileReady()) return showProfile(true);
+  if (/^#\/history/.test(location.hash)) { leaveLocal(); showHistory(); return; }
   if (code) { if (R.code !== code) enterRoom(code); else scheduleRender(); }
   else { leaveLocal(); showHome(); }
 }
@@ -97,8 +157,21 @@ function showProfile(first = false) {
     if (!n) { toast('Type a name first'); name.focus(); return; }
     prefs.name = n; prefs.av = av; savePrefs();
     if (R.code) net.update(`rooms/${R.code}/members/${net.uid}`, { name: n, av }).catch(() => {});
+    pushProfile();
     route();
   };
+  const u = acct();
+  const account = u.demo ? null : h('div', { class: 'acct' + (signedIn() ? ' on' : '') },
+    signedIn()
+      ? [h('div', { class: 'acct-row' }, u.photo ? h('img', { class: 'acct-ph', src: u.photo, alt: '', referrerpolicy: 'no-referrer' }) : h('span', { class: 'g-logo' }, 'G'),
+        h('div', { class: 'grow' }, h('b', null, u.name || 'Google account'), h('small', null, u.email || 'Signed in')),
+        h('button', { class: 'btn tiny ghost', onclick: signOutGoogle }, 'Sign out')),
+      h('div', { class: 'row gap', style: { flexWrap: 'wrap' } },
+        u.photo ? h('button', { class: 'btn tiny ghost', onclick: () => { av = { ...av, p: u.photo }; paint(); } }, 'Use my Google photo') : null,
+        h('button', { class: 'btn tiny ghost', onclick: () => { location.hash = '#/history'; } }, '📜 My games')),
+      h('small', { class: 'muted' }, 'Your name, picture and game history are saved to your account.')]
+      : [h('button', { class: 'btn google', onclick: googleSignIn }, h('span', { class: 'g-logo' }, 'G'), 'Sign in with Google'),
+        h('small', { class: 'muted' }, 'Optional. Keeps your profile and the history of every game you play, on all your devices.')]);
   clear(app).append(h('main', { class: 'profile' },
     h('div', { class: 'profile-card' },
       h('div', { class: 'logo-row' }, logo()),
@@ -106,6 +179,7 @@ function showProfile(first = false) {
       preview, name,
       h('div', { class: 'label' }, 'Pick a picture'), grid,
       h('div', { class: 'label' }, 'Background'), colors,
+      account ? h('div', { class: 'label' }, 'Account') : null, account,
       h('div', { class: 'row gap' },
         first ? null : h('button', { class: 'btn ghost', onclick: () => route() }, 'Cancel'),
         h('button', { class: 'btn green grow', onclick: save }, first ? 'Let’s play' : 'Save')))));
@@ -114,6 +188,44 @@ function showProfile(first = false) {
 
 function logo() {
   return h('div', { class: 'logo' }, h('span', { class: 'logo-dice' }, dieEl(5, 'red'), dieEl(3, 'white')), h('b', null, 'Game Night'));
+}
+
+// ───────────── my games (history) ─────────────
+async function showHistory() {
+  closeSheets();
+  document.title = 'My games · Game Night';
+  const body = h('main', { class: 'history' }, h('p', { class: 'muted center' }, 'Loading your games…'));
+  clear(app).append(
+    h('header', { class: 'topbar' }, h('button', { class: 'icon-btn', 'aria-label': 'Back', onclick: () => { location.hash = ''; } }, '←'),
+      h('div', { class: 'top-title' }, h('b', null, '📜 My games')), h('div', { class: 'grow' }),
+      h('button', { class: 'chip', onclick: () => showProfile() }, avatarEl(prefs.av, { size: 30 }), h('span', null, prefs.name))),
+    body);
+  const u = acct();
+  let list = [];
+  try { list = Object.entries((await net.getLast(`users/${net.uid}/history`, 300)) || {}).map(([k, v]) => ({ k, ...v })).reverse(); }
+  catch (e) { body.replaceChildren(h('p', { class: 'notice' }, friendlyError(e))); return; }
+  const games = list.length, wins = list.filter((x) => x.won).length;
+  const per = {};
+  for (const x of list) { const p = (per[x.g] = per[x.g] || { name: x.name, n: 0, w: 0 }); p.n++; if (x.won) p.w++; }
+  const when = (x) => { const t = typeof x.at === 'number' ? x.at : x.start; if (!t) return ''; const d = new Date(t); return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' }) + ' · ' + d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); };
+  const mins = (x) => (typeof x.at === 'number' && typeof x.start === 'number' && x.at > x.start ? Math.max(1, Math.round((x.at - x.start) / 60000)) : null);
+  const modeName = (x) => (x.mode && x.mode !== 'classic' ? (CATALOG[x.g]?.options || []).flatMap((o) => o.choices || []).find((c) => c[0] === x.mode)?.[1]?.split(' (')[0] || x.mode : '');
+  body.replaceChildren(...[
+    !signedIn() ? h('div', { class: 'notice acct-nudge' }, u.demo ? 'Demo mode: history stays on this device.' : [h('span', null, 'Sign in with Google to keep this history on all your devices. '), h('button', { class: 'btn tiny google', onclick: googleSignIn }, h('span', { class: 'g-logo' }, 'G'), 'Sign in')]) : null,
+    h('section', { class: 'hstats' },
+      h('div', null, h('b', null, games), h('small', null, 'games')),
+      h('div', null, h('b', null, wins), h('small', null, 'wins')),
+      h('div', null, h('b', null, games ? Math.round((wins / games) * 100) + '%' : '–'), h('small', null, 'win rate'))),
+    Object.keys(per).length ? h('section', { class: 'hper' }, Object.entries(per).sort((a, b) => b[1].n - a[1].n).map(([id, p]) => h('div', { class: 'hgame', style: { background: CATALOG[id]?.bg || '#868e96' } },
+      h('span', { class: 'tile-ic' + ((CATALOG[id]?.icon || '').length > 2 ? ' txt' : '') }, CATALOG[id]?.icon || '🎲'), h('b', null, p.name), h('small', null, `${p.n} played · ${p.w} won`)))) : null,
+    h('section', { class: 'hlist' }, games ? list.map((x) => h('div', { class: 'hrow' + (x.won ? ' won' : '') },
+      h('span', { class: 'hic' + ((CATALOG[x.g]?.icon || '').length > 2 ? ' txt' : ''), style: { background: CATALOG[x.g]?.bg || '#868e96' } }, CATALOG[x.g]?.icon || '🎲'),
+      h('div', { class: 'grow' },
+        h('div', { class: 'hl1' }, h('b', null, x.name + (modeName(x) ? ` · ${modeName(x)}` : '')), h('span', { class: 'hres' }, x.won ? '🏆 Won' : x.draw ? '🤝 Draw' : x.rank ? `#${x.rank} of ${x.of}` : 'Lost')),
+        h('div', { class: 'hl2' }, [when(x), mins(x) ? `${mins(x)} min` : null, x.room ? `room ${x.room}` : null].filter(Boolean).join(' · ')),
+        h('div', { class: 'hl3' }, 'With ', (x.players || []).filter((n) => n !== prefs.name).join(', ') || 'yourself', x.won || x.draw ? '' : ` · winner ${(x.winners || []).join(' & ')}`, x.score != null ? ` · your score ${x.score}` : ''))))
+      : h('p', { class: 'muted center' }, 'No games yet. Finished games show up here.')),
+  ].filter(Boolean));
 }
 
 // ───────────── home ─────────────
@@ -125,7 +237,8 @@ function showHome() {
   codeIn.addEventListener('input', () => { codeIn.value = codeIn.value.toUpperCase().replace(/[^A-Z]/g, ''); });
   clear(app).append(
     h('header', { class: 'topbar home-top' }, logo(), h('div', { class: 'grow' }),
-      h('button', { class: 'chip', onclick: () => showProfile() }, avatarEl(prefs.av, { size: 30 }), h('span', null, prefs.name)),
+      h('button', { class: 'chip', onclick: () => showProfile() }, avatarEl(prefs.av, { size: 30 }), h('span', null, prefs.name), signedIn() ? h('i', { class: 'g-dot', title: 'Signed in with Google' }) : null),
+      h('button', { class: 'icon-btn', 'aria-label': 'My games', title: 'My games', onclick: () => { location.hash = '#/history'; } }, '📜'),
       h('button', { class: 'icon-btn', 'aria-label': 'Settings', onclick: settingsSheet }, '⚙️')),
     h('main', { class: 'home' },
       h('section', { class: 'hero' },
@@ -217,7 +330,8 @@ const gameValid = () => R.game && CATALOG[R.game.id] && typeof R.game.s === 'str
 function buildShell() {
   clear(app).append(
     h('header', { class: 'topbar room-top' }),
-    h('div', { class: 'room-body' }, h('main', { class: 'room-main' }), h('aside', { class: 'chat' })));
+    h('div', { class: 'room-body' }, h('main', { class: 'room-main' }), h('aside', { class: 'chat', 'aria-label': 'Chat' })),
+    h('div', { class: 'chat-peek' }));
   renderTop();
   renderChat();
 }
@@ -321,7 +435,6 @@ function settingsSheet() {
     title: 'Settings', cls: 'settings',
     body: h('div', { class: 'stack' },
       h('div', { class: 'label' }, 'Theme'), seg('theme', [['light', '☀️ Light'], ['dark', '🌙 Dark'], ['auto', 'Auto']]),
-      h('div', { class: 'label' }, 'Chess board'), seg('chess', [['2d', 'Classic 2D'], ['flat', 'Flat 3D'], ['3d', '3D']]),
       h('div', { class: 'label' }, 'Card table'), seg('table', [['green', 'Green'], ['blue', 'Blue'], ['red', 'Red'], ['wood', 'Wood']]),
       h('div', { class: 'label' }, 'Sound'), seg('sound', [[true, '🔊 On'], [false, '🔇 Off']]),
       h('button', { class: 'btn ghost', onclick: () => { closeSheets(); showProfile(); } }, avatarEl(prefs.av, { size: 24 }), ' Edit name & picture')),
@@ -340,42 +453,64 @@ function onChat(v) {
   if (chatPrimed) {
     for (const m of fresh) {
       if (isReaction(m.text)) floatEmoji(m.text, document.querySelector(`[data-uid="${m.uid}"] .avatar, [data-uid="${m.uid}"]`));
-      else if (m.uid !== net.uid && !R.chatOpen) { sfx.play('pop'); }
+      else if (m.uid !== net.uid && !R.chatOpen) { sfx.play('pop'); peek(m); }
     }
   } else {
     R.seenChat = Math.max(0, ...Object.values(v).map((m) => m.ts || 0));
     chatPrimed = true;
   }
-  if (R.chatOpen || matchMedia('(min-width: 1000px)').matches) R.seenChat = Math.max(R.seenChat, ...Object.values(v).map((m) => m.ts || 0));
+  if (R.chatOpen) R.seenChat = Math.max(R.seenChat, ...Object.values(v).map((m) => m.ts || 0));
   renderChat();
   renderTop();
+}
+// A new message while the chat is hidden: a small bubble pops up in the corner for a few seconds.
+function peek(m) {
+  const box = $('.chat-peek');
+  if (!box) return;
+  const b = h('button', { class: 'peek', onclick: () => { b.remove(); if (!R.chatOpen) toggleChat(); } },
+    avatarEl(R.members[m.uid]?.av, { size: 26 }), h('span', null, h('small', null, nameOf(m.uid)), h('b', null, m.text)));
+  box.appendChild(b);
+  while (box.children.length > 3) box.firstChild.remove();
+  setTimeout(() => b.classList.add('out'), 4200);
+  setTimeout(() => b.remove(), 4600);
 }
 const isReaction = (t) => /^(\p{Extended_Pictographic}|️|‍){1,4}$/u.test(t || '') || t === 'GG';
 
 function renderChat() {
   const box = $('.chat');
   if (!box) return;
+  if (!box.querySelector('.chat-list')) {
+    // Built once, so a half-typed message survives incoming messages.
+    const inp = h('input', { class: 'chat-in', maxlength: 300, placeholder: 'Message…', enterkeyhint: 'send' });
+    const send = (text) => {
+      text = (text || '').trim().slice(0, 300);
+      if (!text) return;
+      net.push(`rooms/${R.code}/chat`, { uid: net.uid, text, ts: net.ts() }).catch((e) => toast(friendlyError(e), 'err'));
+    };
+    box.replaceChildren(
+      h('div', { class: 'chat-head' }, h('b', null, '💬 Chat'), h('button', { class: 'icon-btn', 'aria-label': 'Hide chat', title: 'Hide chat', onclick: toggleChat }, '✕')),
+      h('div', { class: 'chat-list' }),
+      h('div', { class: 'reacts' }, ['😂', '🔥', '👏', '😱', '😡', '🎉', '🙏', 'GG'].map((e) => h('button', { onclick: () => send(e) }, e))),
+      h('form', { class: 'chat-form', onsubmit: (e) => { e.preventDefault(); send(inp.value); inp.value = ''; } }, inp, h('button', { class: 'btn blue small' }, 'Send')));
+  }
+  const list = box.querySelector('.chat-list');
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
   const msgs = Object.entries(R.chat || {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([, m]) => m);
-  const list = h('div', { class: 'chat-list' }, msgs.length ? msgs.map((m) => h('div', { class: 'msg' + (m.uid === net.uid ? ' me' : '') + (isReaction(m.text) ? ' react' : '') },
+  list.replaceChildren(...(msgs.length ? msgs.map((m) => h('div', { class: 'msg' + (m.uid === net.uid ? ' me' : '') + (isReaction(m.text) ? ' react' : '') },
     avatarEl(R.members[m.uid]?.av, { size: 26 }),
-    h('div', null, h('small', null, nameOf(m.uid)), h('p', null, m.text)))) : h('p', { class: 'muted center' }, 'Say hi 👋'));
-  const inp = h('input', { class: 'chat-in', maxlength: 300, placeholder: 'Message…' });
-  const send = (text) => {
-    text = (text || '').trim().slice(0, 300);
-    if (!text) return;
-    net.push(`rooms/${R.code}/chat`, { uid: net.uid, text, ts: net.ts() }).catch((e) => toast(friendlyError(e), 'err'));
-  };
-  box.replaceChildren(
-    h('div', { class: 'chat-head' }, h('b', null, 'Chat'), h('button', { class: 'icon-btn', onclick: toggleChat }, '✕')),
-    list,
-    h('div', { class: 'reacts' }, ['😂', '🔥', '👏', '😱', '😡', '🎉', '🙏', 'GG'].map((e) => h('button', { onclick: () => send(e) }, e))),
-    h('form', { class: 'chat-form', onsubmit: (e) => { e.preventDefault(); send(inp.value); inp.value = ''; } }, inp, h('button', { class: 'btn blue small' }, 'Send')));
-  list.scrollTop = list.scrollHeight;
+    h('div', null, h('small', null, nameOf(m.uid)), h('p', null, m.text)))) : [h('p', { class: 'muted center' }, 'Say hi 👋')]));
+  if (atBottom || !R.chatOpen) list.scrollTop = list.scrollHeight;
 }
 function toggleChat() {
   R.chatOpen = !R.chatOpen;
   document.body.classList.toggle('chat-open', R.chatOpen);
-  if (R.chatOpen) R.seenChat = Math.max(R.seenChat, ...Object.values(R.chat).map((m) => m.ts || 0));
+  if (R.chatOpen) {
+    R.seenChat = Math.max(R.seenChat, ...Object.values(R.chat).map((m) => m.ts || 0));
+    $('.chat-peek')?.replaceChildren();
+    const list = $('.chat-list');
+    if (list) list.scrollTop = list.scrollHeight;
+    if (matchMedia('(min-width: 700px)').matches) setTimeout(() => $('.chat-in')?.focus(), 230);
+  }
   renderTop();
 }
 
@@ -549,6 +684,7 @@ function afterRender(state, ctx) {
   const key = R.viewKey;
   if (res && R.celebrated !== key) {
     R.celebrated = key;
+    recordHistory(res);
     setTimeout(() => { if (R.viewKey === key) showVictory(res, ctx); }, res.delay ?? 1400);
   }
   gameOverBar(res);

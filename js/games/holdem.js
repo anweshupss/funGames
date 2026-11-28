@@ -207,7 +207,43 @@ export function removePlayer(s0, uid, ctx) {
 }
 
 // ── view ──
+// Hand-ranking reference, strongest first, with an example of each.
+const RANKING = [
+  ['Royal flush', 'A K Q J 10, all one suit', ['AS', 'KS', 'QS', 'JS', 'TS']],
+  ['Straight flush', 'Five in a row, all one suit', ['9H', '8H', '7H', '6H', '5H']],
+  ['Four of a kind', 'Four cards of one rank', ['QC', 'QD', 'QH', 'QS', '7D']],
+  ['Full house', 'Three of a kind + a pair', ['KD', 'KH', 'KS', '4C', '4H']],
+  ['Flush', 'Any five of one suit', ['AD', 'JD', '8D', '6D', '2D']],
+  ['Straight', 'Five in a row, any suits (A-2-3-4-5 counts)', ['TC', '9D', '8S', '7H', '6C']],
+  ['Three of a kind', 'Three cards of one rank', ['7S', '7H', '7D', 'KC', '2S']],
+  ['Two pair', 'Two different pairs', ['JH', 'JC', '5S', '5D', 'AH']],
+  ['Pair', 'Two cards of one rank', ['TS', 'TH', 'KD', '6C', '3S']],
+  ['High card', 'Nothing else: the highest card plays', ['AC', 'JS', '8H', '5D', '3C']],
+];
+export function handsSheet(current) {
+  sheet({
+    title: 'Poker hands, best first', cls: 'hd-ranks-sheet',
+    body: h('div', { class: 'hd-ranks' },
+      h('p', { class: 'muted small' }, 'Your best five cards from your 2 + the 5 on the table. Same hand type? Higher cards win; suits never break ties.'),
+      RANKING.map(([name, txt, cards], i) => h('div', { class: 'hd-rank' + (name === current ? ' now' : '') },
+        h('b', { class: 'n' }, i + 1),
+        h('div', { class: 'what' }, h('b', null, name, name === current ? h('span', { class: 'you' }, 'you have this') : null), h('small', null, txt)),
+        h('div', { class: 'ex' }, cards.map((c) => cardEl(c)))))),
+  });
+}
+
 injectCSS('holdem', `
+.hd-ranks-btn { position: absolute; right: 10px; top: 10px; z-index: 6; background: rgba(0,0,0,.38); color: #fff; border: 0; border-radius: 12px; padding: 6px 11px; font: 600 13px var(--head); }
+.hd-ranks { display: grid; gap: 6px; }
+.hd-rank { display: grid; grid-template-columns: 26px 1fr auto; gap: 8px; align-items: center; background: var(--bg2); border-radius: 12px; padding: 6px 8px; }
+.hd-rank.now { background: color-mix(in srgb, #ffd43b 35%, var(--card)); box-shadow: 0 0 0 2px #fab005; }
+.hd-rank .n { font: 700 18px var(--head); color: var(--ink2); text-align: center; }
+.hd-rank .what { display: flex; flex-direction: column; min-width: 0; }
+.hd-rank .what small { color: var(--ink2); font-weight: 700; font-size: 12px; }
+.hd-rank .you { margin-left: 6px; font: 700 10px var(--head); background: #fab005; color: #3b2a00; border-radius: 99px; padding: 1px 6px; vertical-align: middle; }
+.hd-rank .ex { display: flex; gap: 2px; }
+.hd-rank .ex .pcard { --cw: 26px; box-shadow: 0 1px 2px rgba(0,0,0,.3); }
+@media (min-width: 520px) { .hd-rank .ex .pcard { --cw: 32px; } }
 .hd .tcenter { top: 57%; }
 .hd-board { display: flex; gap: 5px; }
 .hd-board .slot { width: 50px; height: 70px; border-radius: 6px; border: 2px dashed rgba(255,255,255,.25); }
@@ -293,7 +329,9 @@ export function view() {
     // me
     const mine = H.hole[me];
     T.hand.replaceChildren(mine ? h('div', { class: 'my-hole' }, mine.map((c) => cardEl(c, { cls: (winCards.has(c) ? 'win ' : '') + (H.folded[me] ? 'dim' : '') }))) : h('div', { class: 'hint' }, ctx.playing ? (s.stacks[me] > 0 ? 'Waiting for the next hand' : 'You’re out of chips') : 'Watching'));
-    const myBest = mine && H.board.length >= 3 && !H.folded[me] ? best([...mine, ...H.board]).name : null;
+    const bestNow = mine && H.board.length >= 3 && !H.folded[me] ? best([...mine, ...H.board]) : null;
+    const myBest = bestNow ? (bestNow.rank[0] === 8 && bestNow.rank[1] === 14 ? 'Royal flush' : bestNow.name) : null;
+    T.felt.appendChild(h('button', { class: 'hd-ranks-btn', onclick: () => handsSheet(myBest) }, '🃏 Hand ranks'));
     T.meInfo.replaceChildren(h('span', { class: 'stack-n', style: { color: 'var(--yellow-d)' } }, '● ' + fmt(s.stacks[me] || 0)), myBest ? ` · ${myBest}` : '', H.bets[me] ? ` · bet ${fmt(H.bets[me])}` : '');
     const acts = [];
     if (ctx.playing && turnU === me) {

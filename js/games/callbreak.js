@@ -7,7 +7,9 @@ const r1 = (x) => Math.round(x * 10) / 10;
 
 export function setup(players, opts = {}, { rng = Math.random } = {}) {
   if (players.length !== 4) fail('Call Break needs exactly 4 players.');
-  const s = { players, dealer: Math.floor(rng() * 4), rounds: Number(opts.rounds || 5), strict: opts.strict !== false, history: [], deal: 0, trump: 'S', ev: 0 };
+  // Standard scoring: call 3 and make 5 scores 3.2. The optional 'strict' house rule (Call Bridge,
+  // as on pagat.com) treats 2 or more extra hands as a miss.
+  const s = { players, dealer: Math.floor(rng() * 4), rounds: Number(opts.rounds || 5), strict: opts.strict === true, history: [], deal: 0, trump: 'S', ev: 0 };
   return newDeal(s, rng);
 }
 

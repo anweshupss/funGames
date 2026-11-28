@@ -163,6 +163,28 @@ function noise(dur, { at = 0, vol = 0.18, freq = 2400, q = 0.8 } = {}) {
   src.start(t);
 }
 
+// A wooden knock (chess pieces on a board): a short bright click plus a few quickly damped
+// body resonances, like a boxwood piece landing on a wooden board.
+function knock({ at = 0, vol = 0.4, pitch = 1 } = {}) {
+  const a = ac(); if (!a) return;
+  const t = a.currentTime + at;
+  const out = a.createGain(); out.gain.value = vol; out.connect(a.destination);
+  const len = Math.floor(a.sampleRate * 0.014);
+  const buf = a.createBuffer(1, len, a.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 4);
+  const src = a.createBufferSource(); src.buffer = buf;
+  const bp = a.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 2400 * pitch; bp.Q.value = 1.1;
+  src.connect(bp).connect(out); src.start(t);
+  for (const [f, dec, g] of [[455, 0.075, 0.6], [1120, 0.05, 0.32], [2380, 0.028, 0.18], [150, 0.055, 0.4]]) {
+    const o = a.createOscillator(); o.type = 'sine'; o.frequency.setValueAtTime(f * pitch, t);
+    o.frequency.exponentialRampToValueAtTime(f * pitch * 0.97, t + dec);
+    const gg = a.createGain();
+    gg.gain.setValueAtTime(0.0001, t); gg.gain.exponentialRampToValueAtTime(g, t + 0.0025); gg.gain.exponentialRampToValueAtTime(0.0001, t + dec);
+    o.connect(gg).connect(out); o.start(t); o.stop(t + dec + 0.03);
+  }
+}
+
 export const sfx = {
   set on(v) { enabled = v; },
   get on() { return enabled; },
@@ -188,6 +210,14 @@ export const sfx = {
           [262, 330, 392].forEach((f) => tone(f, 0.9, { vol: 0.04, at: 0.65, type: 'sine' }));
           break;
         case 'build': noise(0.06, { freq: 800, vol: 0.3, q: 2 }); tone(220, 0.08, { vol: 0.06, at: 0.02, type: 'square' }); break;
+        case 'wood': knock({ vol: 0.45, pitch: 0.94 + Math.random() * 0.12 }); break;
+        case 'woodtap': knock({ vol: 0.16, pitch: 1.3 }); break;
+        case 'woodcap': knock({ vol: 0.3, pitch: 1.18 }); knock({ at: 0.075, vol: 0.5, pitch: 0.9 }); break;
+        case 'woodcastle': knock({ vol: 0.42 }); knock({ at: 0.14, vol: 0.38, pitch: 1.1 }); break;
+        case 'crumble':
+          noise(0.55, { freq: 380, vol: 0.16, q: 0.5 });
+          for (let i = 0; i < 12; i++) knock({ at: 0.02 + Math.pow(Math.random(), 1.6) * 0.6, vol: 0.06 + Math.random() * 0.14, pitch: 1.4 + Math.random() * 1.1 });
+          break;
       }
     } catch { /* audio not available */ }
   },

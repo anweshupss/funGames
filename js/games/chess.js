@@ -1,4 +1,5 @@
-// Chess: full rules engine + three board styles (classic 2D, flat 3D, WebGL 3D).
+// Chess: full rules engine + a classic black-and-white board, wooden sounds and a
+// crumbling king on checkmate.
 import { fail, shuffle } from '../util.js';
 import { h, injectCSS, svgURL, sheet, confirmBox, fmtTime } from '../ui.js';
 import { avatarEl } from '../avatars.js';
@@ -229,7 +230,7 @@ export function result(st) {
   if (!st.over) return null;
   const { result: r, reason } = st.over;
   const winners = r === '1-0' ? [st.white] : r === '0-1' ? [st.black] : [];
-  return { winners, sub: REASON[reason] || reason, rows: [['Moves', String(Math.ceil(st.san.length / 2))], ['Result', r.replace('1/2-1/2', '½–½')]] };
+  return { winners, sub: REASON[reason] || reason, rows: [['Moves', String(Math.ceil(st.san.length / 2))], ['Result', r.replace('1/2-1/2', '½–½')]], delay: reason === 'checkmate' ? 3000 : 1200 };
 }
 export const toAct = (st) => (st.over ? [] : [st.turn === 'w' ? st.white : st.black]);
 export function removePlayer(st0, uid) {
@@ -237,6 +238,7 @@ export function removePlayer(st0, uid) {
   if (!st.over) finish(st, uid === st.white ? '0-1' : '1-0', 'left');
   return st;
 }
+
 
 // ───────────────────────── piece art ─────────────────────────
 const BASE2D = '<path d="M24 80h52a4 4 0 0 1 4 4v4a4 4 0 0 1-4 4H24a4 4 0 0 1-4-4v-4a4 4 0 0 1 4-4z"/>';
@@ -248,27 +250,14 @@ const SHAPES = {
   q: '<circle cx="24" cy="25" r="5"/><circle cx="37" cy="17" r="5"/><circle cx="50" cy="14" r="5"/><circle cx="63" cy="17" r="5"/><circle cx="76" cy="25" r="5"/><path d="M28 54 24 30l11 14 2-22 8 19 5-23 5 23 8-19 2 22 11-14-4 24z"/><path d="M34 80l4-26h24l4 26z"/>',
   k: '<path d="M46 6h8v8h8v8h-8v8h-8v-8h-8v-8h8z"/><path d="M30 48c-6-17 6-23 20-15 14-8 26-2 20 15z"/><path d="M33 80l4-32h26l4 32z"/><path d="M36 58h28" fill="none" class="dl"/>',
 };
+// Classic black and white pieces. Black pieces get a pale rim so they read on the dark squares.
 function piece2D(p) {
   const w = colorOf(p) === 'w', t = p.toLowerCase();
-  const fill = w ? '#fbfaf6' : '#2b2d33', stroke = w ? '#2b2d33' : '#0d0e11', det = w ? '#2b2d33' : '#e9e6df';
+  const fill = w ? '#fdfdfb' : '#1c1d21', stroke = w ? '#1c1d21' : '#c9cbcf', det = w ? '#1c1d21' : '#e6e7ea';
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><style>.dl{stroke:${det};stroke-width:3}.dt{fill:${det};stroke:none}</style>
-<g fill="${fill}" stroke="${stroke}" stroke-width="3.2" stroke-linejoin="round">${SHAPES[t]}${BASE2D}</g></svg>`;
+<g fill="${fill}" stroke="${stroke}" stroke-width="${w ? 3.2 : 2.6}" stroke-linejoin="round">${SHAPES[t]}${BASE2D}</g></svg>`;
 }
-// Flat-3D: chunky, shaded pieces standing up, viewed from the front.
-function piece3D(p) {
-  const w = colorOf(p) === 'w', t = p.toLowerCase();
-  const [l, m, d, o] = w ? ['#ffffff', '#f1ebdf', '#c9bea9', '#8c7f68'] : ['#6b7184', '#3b4050', '#1c1f28', '#0b0c10'];
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -12 100 124"><defs>
-<linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="${m}"/><stop offset=".32" stop-color="${l}"/><stop offset="1" stop-color="${d}"/></linearGradient>
-<radialGradient id="sh" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="rgba(0,0,0,.45)"/><stop offset="1" stop-color="rgba(0,0,0,0)"/></radialGradient></defs>
-<ellipse cx="50" cy="104" rx="40" ry="9" fill="url(#sh)"/>
-<style>.dl{stroke:${w ? '#a3967f' : '#9aa1b8'};stroke-width:3}.dt{fill:${w ? '#5d5444' : '#cfd3df'};stroke:none}</style>
-<g fill="url(#g)" stroke="${o}" stroke-width="3" stroke-linejoin="round">
-<ellipse cx="50" cy="96" rx="33" ry="8"/><path d="M17 88v8c0 4 15 8 33 8s33-4 33-8v-8z"/><ellipse cx="50" cy="88" rx="33" ry="8"/>
-${SHAPES[t].replace(/<path d="M24 80[^"]*"\/>/, '')}</g>
-<path d="M30 30q4-10 10-12" stroke="rgba(255,255,255,${w ? 0.9 : 0.35})" stroke-width="4" fill="none" stroke-linecap="round"/></svg>`;
-}
-export const pieceURL = (p, style = '2d') => svgURL(`chess:${style}:${p}`, () => (style === 'flat' ? piece3D(p) : piece2D(p)));
+export const pieceURL = (p) => svgURL(`chess:bw:${p}`, () => piece2D(p));
 
 // ───────────────────────── view ─────────────────────────
 injectCSS('chess', `
@@ -282,33 +271,24 @@ injectCSS('chess', `
 .chess .clock { font: 700 18px var(--head); padding: 4px 10px; border-radius: 10px; background: var(--bg2); min-width: 70px; text-align: center; font-variant-numeric: tabular-nums; }
 .chess .clock.run { background: var(--ink); color: var(--bg); }
 .chess .clock.low { background: var(--red); color: #fff; }
-.boardwrap { width: var(--bw); height: var(--bh); position: relative; touch-action: none; flex: none; }
-.board2d { position: absolute; inset: 0; display: grid; grid-template: repeat(8, 1fr) / repeat(8, 1fr); border-radius: 8px; overflow: hidden;
-  box-shadow: 0 0 0 6px #5d3a20, 0 0 0 8px #3a2212, 0 12px 26px rgba(0,0,0,.35); }
+.boardwrap { width: var(--bw); height: var(--bw); position: relative; touch-action: none; flex: none; }
+.board2d { position: absolute; inset: 0; display: grid; grid-template: repeat(8, 1fr) / repeat(8, 1fr); border-radius: 4px; overflow: hidden;
+  box-shadow: 0 0 0 5px #1b1c20, 0 0 0 7px #55595f, 0 12px 26px rgba(0,0,0,.35); }
 .sq { position: relative; display: grid; place-items: center; }
-.sq.l { background: #efd9b5; } .sq.d { background: #b07a52; }
-.sq.last::before { content: ''; position: absolute; inset: 0; background: rgba(255, 212, 59, .45); }
+.sq.l { background: #f2f2ee; } .sq.d { background: #5c616b; }
+.sq.last::before { content: ''; position: absolute; inset: 0; background: rgba(250, 204, 60, .68); }
 .sq.sel::before { content: ''; position: absolute; inset: 0; background: rgba(58, 134, 255, .45); }
 .sq.chk::before { content: ''; position: absolute; inset: 0; background: radial-gradient(circle, rgba(255,40,40,.9), rgba(255,40,40,0) 70%); }
-.sq.tgt::after { content: ''; position: absolute; width: 30%; height: 30%; border-radius: 50%; background: rgba(20, 30, 40, .35); z-index: 3; pointer-events: none; }
-.sq.tgt.cap::after { width: 86%; height: 86%; background: transparent; box-shadow: inset 0 0 0 5px rgba(20, 30, 40, .4); }
-.sq .coord { position: absolute; font: 700 10px var(--body); opacity: .75; pointer-events: none; }
+.sq.tgt::after { content: ''; position: absolute; width: 30%; height: 30%; border-radius: 50%; background: rgba(40, 140, 255, .55); z-index: 3; pointer-events: none; }
+.sq.tgt.cap::after { width: 86%; height: 86%; background: transparent; box-shadow: inset 0 0 0 5px rgba(40, 140, 255, .6); }
+.sq .coord { position: absolute; font: 700 10px var(--body); opacity: .8; pointer-events: none; }
 .sq .coord.f { right: 3px; bottom: 1px; } .sq .coord.r { left: 3px; top: 1px; }
-.sq.l .coord { color: #b07a52; } .sq.d .coord { color: #efd9b5; }
+.sq.l .coord { color: #5c616b; } .sq.d .coord { color: #f2f2ee; }
 .pc { position: absolute; inset: 4%; z-index: 2; pointer-events: none; }
 .pc img { width: 100%; height: 100%; display: block; filter: drop-shadow(0 2px 1px rgba(0,0,0,.3)); }
+.pc.gone { visibility: hidden; }
 .drag-ghost { position: fixed; z-index: 999; pointer-events: none; transform: translate(-50%, -60%) scale(1.25); filter: drop-shadow(0 8px 8px rgba(0,0,0,.4)); }
 .drag-ghost img { width: 100%; height: 100%; }
-/* flat 3D */
-.flatstage { position: absolute; inset: 0; perspective: 1100px; perspective-origin: 50% 0%; }
-.flatstage .board2d { inset: auto; left: 0; right: 0; bottom: 16px; height: var(--bw); transform-origin: 50% 100%; transform: rotateX(34deg); transform-style: preserve-3d; overflow: visible;
-  box-shadow: 0 0 0 7px #6b4426, 0 14px 0 7px #3f2715, 0 30px 40px rgba(0,0,0,.35); border-radius: 6px; }
-.flatstage .sq { transform-style: preserve-3d; transform: translateZ(.6px); }
-.flatstage .pc { inset: auto; left: 4%; right: 4%; bottom: 14%; height: 128%; transform-origin: 50% 100%; transform: rotateX(-34deg); }
-.flatstage .pc img { filter: none; }
-.flatstage .sq.tgt::after { transform: translateZ(1px); }
-.board3d { position: absolute; inset: 0; border-radius: 12px; overflow: hidden; }
-.board3d canvas { width: 100%; height: 100%; display: block; touch-action: none; }
 .chess .status { min-height: 22px; font: 600 15px var(--head); color: var(--ink2); text-align: center; }
 .chess .status.check { color: var(--red); }
 .chess .moves { width: var(--bw); display: flex; gap: 6px; overflow-x: auto; font: 700 13px var(--body); color: var(--ink2); padding: 2px 0; scrollbar-width: none; }
@@ -317,10 +297,85 @@ injectCSS('chess', `
 .promo-pick { display: flex; gap: 10px; justify-content: center; }
 .promo-pick button { width: 70px; height: 70px; border-radius: 16px; border: 2px solid var(--line); background: var(--bg2); padding: 6px; }
 .promo-pick img { width: 100%; height: 100%; }
+.crumble { position: fixed; z-index: 930; pointer-events: none; }
+.crumble .frag { position: absolute; inset: 0; background-size: 100% 100%; background-repeat: no-repeat; will-change: transform; }
+.crumble .dust { position: absolute; left: 50%; bottom: 4%; width: 12%; aspect-ratio: 1; margin-left: -6%; border-radius: 50%; background: rgba(140, 140, 140, .6); }
 `);
 
+// Checkmate: the mated king shakes, shatters into shards that tumble into a little heap of rubble,
+// then the rubble sinks into the board.
+function crumbleKing(pcEl, url) {
+  return new Promise((done) => {
+    if (!pcEl) { done(); return; }
+    const r = pcEl.getBoundingClientRect();
+    if (!r.width) { done(); return; }
+    const W = r.width, H = r.height;
+    sfx.play('woodcap');
+    pcEl.animate([
+      { transform: 'none' }, { transform: 'translateX(-3%) rotate(-7deg)' }, { transform: 'translateX(3%) rotate(7deg)' },
+      { transform: 'translateX(-3%) rotate(-6deg)' }, { transform: 'translateX(2%) rotate(5deg)' }, { transform: 'translateY(-6%) scale(1.05)' },
+    ], { duration: 460, easing: 'ease-in-out' });
+    // Jittered 4×4 lattice → 9 cells → 18 triangular shards that tile the piece exactly.
+    const N = 3, pts = [];
+    for (let y = 0; y <= N; y++) {
+      pts.push([]);
+      for (let x = 0; x <= N; x++) {
+        const inner = x > 0 && x < N && y > 0 && y < N;
+        pts[y].push([x / N + (inner ? (Math.random() - 0.5) * 0.18 : 0), y / N + (inner ? (Math.random() - 0.5) * 0.18 : 0)]);
+      }
+    }
+    const tris = [];
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const a = pts[y][x], b = pts[y][x + 1], c = pts[y + 1][x + 1], d = pts[y + 1][x];
+      if ((x + y) % 2) tris.push([a, b, c], [a, c, d]); else tris.push([a, b, d], [b, c, d]);
+    }
+    const box = h('div', { class: 'crumble', style: { left: r.left + 'px', top: r.top + 'px', width: W + 'px', height: H + 'px' } });
+    document.body.appendChild(box);
+    setTimeout(() => {
+      pcEl.classList.add('gone');
+      sfx.play('crumble');
+      for (const t of tris) {
+        const cx = (t[0][0] + t[1][0] + t[2][0]) / 3, cy = (t[0][1] + t[1][1] + t[2][1]) / 3;
+        const ymax = Math.max(t[0][1], t[1][1], t[2][1]);
+        const f = h('div', { class: 'frag', style: { backgroundImage: `url("${url}")`, clipPath: `polygon(${t.map(([x, y]) => `${(x * 100).toFixed(1)}% ${(y * 100).toFixed(1)}%`).join(',')})`, transformOrigin: `${cx * 100}% ${cy * 100}%` } });
+        box.appendChild(f);
+        // Upper shards fall further and land on top of the lower ones, forming a heap.
+        const dy = (0.96 - ymax) * H - (1 - cy) * H * 0.2 + Math.random() * H * 0.04;
+        const dx = (cx - 0.5) * W * (0.35 + Math.random() * 0.75) + (Math.random() - 0.5) * W * 0.12;
+        const rot = (Math.random() - 0.5) * 150;
+        const fall = 380 + (1 - cy) * 260 + Math.random() * 80;
+        f.animate([
+          { transform: 'translate(0,0) rotate(0deg)', offset: 0 },
+          { transform: `translate(${dx * 0.3}px, ${-H * 0.06}px) rotate(${rot * 0.2}deg)`, offset: 0.18 },
+          { transform: `translate(${dx}px, ${dy}px) rotate(${rot}deg)`, offset: 0.72 },
+          { transform: `translate(${dx * 1.04}px, ${dy - H * 0.05}px) rotate(${rot * 1.06}deg)`, offset: 0.84 },
+          { transform: `translate(${dx * 1.06}px, ${dy}px) rotate(${rot * 1.1}deg)`, offset: 1 },
+        ], { duration: fall, easing: 'cubic-bezier(.45,0,.85,.55)', fill: 'forwards' });
+      }
+      // A puff of dust when the shards land.
+      setTimeout(() => {
+        for (let i = 0; i < 9; i++) {
+          const d = h('div', { class: 'dust' });
+          box.appendChild(d);
+          const ang = Math.PI * (0.1 + 0.8 * (i / 8));
+          d.animate([
+            { transform: 'translate(0,0) scale(.4)', opacity: 0.8 },
+            { transform: `translate(${Math.cos(ang) * W * 0.55}px, ${-Math.sin(ang) * H * 0.35}px) scale(1.6)`, opacity: 0 },
+          ], { duration: 650 + Math.random() * 250, easing: 'ease-out', fill: 'forwards' });
+        }
+      }, 520);
+      // Hold the heap a moment, then sink it into the square.
+      const sink = box.animate([
+        { transform: 'translateY(0)', opacity: 1, clipPath: 'inset(-60% -60% 0 -60%)' },
+        { transform: `translateY(${H * 0.5}px)`, opacity: 0, clipPath: `inset(-60% -60% ${H * 0.5}px -60%)` },
+      ], { duration: 700, delay: 1500, easing: 'ease-in', fill: 'forwards' });
+      sink.finished.then(() => { box.remove(); done(); }, () => { box.remove(); done(); });
+    }, 470);
+  });
+}
+
 export function view() {
-  let root, st, ctx, sel = null, style = null, b3d = null, lastEv = -1, clockTimer = null, els = {}, flagSent = false;
+  let root, st, ctx, sel = null, lastEv = -1, clockTimer = null, els = {}, flagSent = false, crumbled = -1;
 
   const myCol = () => (st ? colOfUid(st, ctx.me) : null);
   const flip = () => myCol() === 'b';
@@ -334,7 +389,7 @@ export function view() {
       promo = await new Promise((res) => {
         let done = false;
         const pick = h('div', { class: 'promo-pick' }, ['q', 'r', 'b', 'n'].map((p) => h('button', { onclick: () => { done = true; res(p); sh.close(); } },
-          h('img', { src: pieceURL(myCol() === 'w' ? p.toUpperCase() : p, style === 'flat' ? 'flat' : '2d') }))));
+          h('img', { src: pieceURL(myCol() === 'w' ? p.toUpperCase() : p) }))));
         const sh = sheet({ title: 'Promote to…', body: pick, onClose: () => { if (!done) res(null); } });
       });
       if (!promo) return true;
@@ -349,12 +404,12 @@ export function view() {
     if (!st || st.over || !ctx.playing) return;
     const p = st.b[sq];
     if (sel != null && sel !== sq && legalFrom(sel).some((m) => m.to === sq)) { tryMove(sel, sq); return; }
-    if (p !== '.' && colorOf(p) === myCol()) { sel = sel === sq ? null : sq; if (st.turn !== myCol() && sel != null) ctx.toast('Wait for your turn'); sfx.play('flip'); }
+    if (p !== '.' && colorOf(p) === myCol()) { sel = sel === sq ? null : sq; if (st.turn !== myCol() && sel != null) ctx.toast('Wait for your turn'); sfx.play('woodtap'); }
     else sel = null;
     paint();
   }
 
-  // Drag support (2D and flat): pointerdown on own piece, drop on any square.
+  // Drag support: pointerdown on your own piece, drop on any square.
   function attachDrag(board) {
     let start = null, ghost = null;
     board.addEventListener('pointerdown', (e) => {
@@ -371,7 +426,7 @@ export function view() {
         start.moved = true;
         sel = start.sq; paint();
         const size = els.wrap.clientWidth / 8;
-        ghost = h('div', { class: 'drag-ghost', style: { width: size + 'px', height: (style === 'flat' ? size * 1.5 : size) + 'px' } }, h('img', { src: pieceURL(p, style === 'flat' ? 'flat' : '2d') }));
+        ghost = h('div', { class: 'drag-ghost', style: { width: size + 'px', height: size + 'px' } }, h('img', { src: pieceURL(p) }));
         document.body.appendChild(ghost);
         const pcEl = board.querySelector(`.sq[data-sq="${start.sq}"] .pc`);
         if (pcEl) pcEl.style.opacity = '.25';
@@ -395,17 +450,11 @@ export function view() {
 
   function layout() {
     const W = root.clientWidth - 16, H = root.clientHeight - 200;
-    let bw = Math.max(240, Math.min(W, H, 720));
-    let bh = bw;
-    if (style === 'flat') { bw = Math.max(240, Math.min(W - 10, H * 1.15, 720)); bh = bw * 0.9 + 16; }
-    if (style === '3d') { bw = Math.max(260, Math.min(W, 760)); bh = Math.max(260, Math.min(H + 30, bw * 1.05)); }
+    const bw = Math.max(240, Math.min(W, H, 720));
     els.box.style.setProperty('--bw', bw + 'px');
-    els.box.style.setProperty('--bh', bh + 'px');
   }
 
   function build() {
-    style = ctx.prefs.chess || '2d';
-    if (b3d) { b3d.destroy(); b3d = null; }
     root.innerHTML = '';
     els = {};
     els.top = h('div', { class: 'pbar' });
@@ -417,27 +466,9 @@ export function view() {
     els.box = h('div', { class: 'chess' }, els.top, els.wrap, els.bot, els.status, els.moves, els.acts);
     root.appendChild(els.box);
     layout();
-    if (style === '3d') {
-      const holder = h('div', { class: 'board3d' });
-      els.wrap.appendChild(holder);
-      import('./chess3d.js').then(({ Board3D }) => {
-        if (!holder.isConnected) return;
-        try {
-          b3d = new Board3D(holder, { onPick: (sq) => tap(sq) });
-          holder.__b3d = b3d;
-          paint();
-        } catch (e) {
-          console.error(e);
-          ctx.toast('3D isn’t supported on this device, showing flat 3D');
-          ctx.prefs.chess = 'flat'; build(); paint();
-        }
-      });
-    } else {
-      els.board = h('div', { class: 'board2d' });
-      if (style === 'flat') els.wrap.appendChild(h('div', { class: 'flatstage' }, els.board));
-      else els.wrap.appendChild(els.board);
-      attachDrag(els.board);
-    }
+    els.board = h('div', { class: 'board2d' });
+    els.wrap.appendChild(els.board);
+    attachDrag(els.board);
   }
 
   function pbar(el, col) {
@@ -466,25 +497,21 @@ export function view() {
     pbar(els.bot, fl ? 'b' : 'w');
     const targets = sel != null ? legalFrom(sel) : [];
     const chk = !st.over && inCheck(st) ? kingSq(st.b, st.turn) : -1;
-    if (style === '3d') {
-      b3d?.set({ board: st.b, flip: fl, sel, targets: targets.map((m) => m.to), last: st.last, check: chk });
-    } else if (els.board) {
-      const files = 'abcdefgh';
-      const sqs = [];
-      for (let k = 0; k < 64; k++) {
-        const i = fl ? 63 - k : k;
-        const r = Rw(i), c = Cl(i);
-        const p = st.b[i];
-        const t = targets.find((m) => m.to === i);
-        const cls = ['sq', (r + c) % 2 ? 'd' : 'l', st.last?.includes(i) ? 'last' : '', sel === i ? 'sel' : '', t ? 'tgt' : '', t && (p !== '.' || t.ep) ? 'cap' : '', i === chk ? 'chk' : ''].join(' ');
-        const showR = Cl(k) === 0, showF = Rw(k) === 7;
-        sqs.push(h('div', { class: cls, 'data-sq': i },
-          style === '2d' && showR ? h('span', { class: 'coord r' }, 8 - r) : null,
-          style === '2d' && showF ? h('span', { class: 'coord f' }, files[c]) : null,
-          p !== '.' ? h('div', { class: 'pc', 'data-p': p }, h('img', { src: pieceURL(p, style), draggable: 'false' })) : null));
-      }
-      els.board.replaceChildren(...sqs);
+    const files = 'abcdefgh';
+    const sqs = [];
+    for (let k = 0; k < 64; k++) {
+      const i = fl ? 63 - k : k;
+      const r = Rw(i), c = Cl(i);
+      const p = st.b[i];
+      const t = targets.find((m) => m.to === i);
+      const cls = ['sq', (r + c) % 2 ? 'd' : 'l', st.last?.includes(i) ? 'last' : '', sel === i ? 'sel' : '', t ? 'tgt' : '', t && (p !== '.' || t.ep) ? 'cap' : '', i === chk ? 'chk' : ''].join(' ');
+      const showR = Cl(k) === 0, showF = Rw(k) === 7;
+      sqs.push(h('div', { class: cls, 'data-sq': i },
+        showR ? h('span', { class: 'coord r' }, 8 - r) : null,
+        showF ? h('span', { class: 'coord f' }, files[c]) : null,
+        p !== '.' ? h('div', { class: 'pc' + (i === crumbled ? ' gone' : ''), 'data-p': p }, h('img', { src: pieceURL(p), draggable: 'false' })) : null));
     }
+    els.board.replaceChildren(...sqs);
     // status
     const me = myCol();
     let status = '', cls = 'status';
@@ -508,16 +535,14 @@ export function view() {
     els.acts.replaceChildren(...acts);
   }
 
-  function animateLast(prev) {
-    if (!st.last || style === '3d') { if (style === '3d' && st.last) b3d?.animate(st.last[0], st.last[1]); return; }
+  function animateLast() {
+    if (!st.last) return;
     const [from, to] = st.last;
     const a = els.board.querySelector(`.sq[data-sq="${from}"]`), b = els.board.querySelector(`.sq[data-sq="${to}"]`);
     const pc = b?.querySelector('.pc');
     if (!a || !pc) return;
     const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-    const dx = ra.left - rb.left, dy = ra.top - rb.top;
-    const tf = style === 'flat' ? ' rotateX(-34deg)' : '';
-    pc.animate([{ transform: `translate(${dx}px,${dy}px)${tf}` }, { transform: `translate(0,0)${tf}` }], { duration: 260, easing: 'cubic-bezier(.3,.7,.2,1)' });
+    pc.animate([{ transform: `translate(${ra.left - rb.left}px,${ra.top - rb.top}px)` }, { transform: 'translate(0,0)' }], { duration: 240, easing: 'cubic-bezier(.3,.7,.2,1)' });
   }
 
   function tick() {
@@ -529,7 +554,7 @@ export function view() {
 
   return {
     render(r, s, c) {
-      const fresh = root !== r || !els.box || !els.box.isConnected || style !== (c.prefs.chess || '2d');
+      const fresh = root !== r || !els.box || !els.box.isConnected;
       root = r; ctx = c;
       const prev = st;
       st = s;
@@ -540,20 +565,27 @@ export function view() {
       if (st.ev !== lastEv) {
         flagSent = false;
         if (prev && st.ev === lastEv + 1) {
-          animateLast(prev);
-          if (st.lastFlags?.check) sfx.play('turn');
-          sfx.play(st.lastFlags?.cap ? 'build' : 'card');
-          if (st.san[st.san.length - 1]?.endsWith('#')) banner('Checkmate!', 'gold');
-          else if (st.lastFlags?.check) banner('Check!', '', 800);
+          animateLast();
+          const f = st.lastFlags || {};
+          // Wooden clack on the landing, a double knock for captures and castling.
+          setTimeout(() => sfx.play(f.cap ? 'woodcap' : f.castle ? 'woodcastle' : 'wood'), 200);
+          if (st.over?.reason === 'checkmate') {
+            const ksq = kingSq(st.b, st.turn);
+            setTimeout(() => {
+              const pc = els.board?.querySelector(`.sq[data-sq="${ksq}"] .pc`);
+              crumbled = ksq;
+              crumbleKing(pc, pieceURL(st.b[ksq]));
+            }, 420);
+            setTimeout(() => banner('Checkmate!', 'gold', 1100), 1900);
+          } else if (f.check) { setTimeout(() => sfx.play('turn'), 260); banner('Check!', '', 800); }
         }
         lastEv = st.ev;
       }
       if (st.clock && !clockTimer) clockTimer = setInterval(tick, 250);
-      if (!els.resize) { els.resize = () => { if (root?.isConnected) { layout(); b3d?.resize(); } }; addEventListener('resize', els.resize); }
+      if (!els.resize) { els.resize = () => { if (root?.isConnected) layout(); }; addEventListener('resize', els.resize); }
     },
     destroy() {
       clearInterval(clockTimer); clockTimer = null;
-      b3d?.destroy(); b3d = null;
       if (els.resize) removeEventListener('resize', els.resize);
     },
   };

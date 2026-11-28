@@ -199,6 +199,7 @@ button.tile:active { transform: translateY(3px); }
 .room-body { display: flex; height: calc(100dvh - var(--top)); }
 .room-main { flex: 1; min-width: 0; overflow: auto; position: relative; }
 body.in-game .room-main { overflow: hidden; }
+/* Chat: hidden until opened. Phones get a bottom sheet; bigger screens a pop-up in the bottom-right corner. */
 .chat { position: fixed; z-index: 60; left: 0; right: 0; bottom: 0; height: min(70vh, 520px); background: var(--card); border-radius: 22px 22px 0 0; box-shadow: var(--shadow-lg);
   display: flex; flex-direction: column; transform: translateY(105%); visibility: hidden; transition: transform .22s ease, visibility 0s linear .22s; padding-bottom: var(--safe-b); }
 .chat-open .chat { transform: none; visibility: visible; transition: transform .22s ease; }
@@ -214,10 +215,20 @@ body.in-game .room-main { overflow: hidden; }
 .reacts { display: flex; gap: 4px; padding: 6px 10px; overflow-x: auto; }
 .reacts button { border: 0; background: var(--bg2); border-radius: 12px; font-size: 20px; padding: 4px 10px; font-weight: 800; flex: none; }
 .chat-form { display: flex; gap: 8px; padding: 6px 12px 12px; }
-@media (min-width: 1000px) {
-  .chat { position: static; transform: none; visibility: visible; height: auto; width: 300px; border-radius: 0; box-shadow: none; border-left: 1px solid var(--line); transition: none; }
-  .chat-head .icon-btn, .chat-btn { display: none; }
+@media (min-width: 700px) {
+  .chat { left: auto; right: 16px; bottom: 16px; width: 340px; height: min(480px, calc(100dvh - var(--top) - 32px)); border-radius: 20px; border: 1px solid var(--line);
+    transform: translateY(20px) scale(.96); transform-origin: bottom right; opacity: 0; transition: transform .2s ease, opacity .2s ease, visibility 0s linear .2s; }
+  .chat-open .chat { transform: none; opacity: 1; transition: transform .2s ease, opacity .2s ease; }
 }
+.chat-peek { position: fixed; right: 12px; top: calc(var(--top) + 8px); z-index: 70; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; pointer-events: none; }
+@media (min-width: 700px) { .chat-peek { top: auto; bottom: 16px; right: 16px; flex-direction: column-reverse; } }
+.peek { pointer-events: auto; display: flex; gap: 8px; align-items: center; text-align: left; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 16px 16px 4px 16px;
+  padding: 8px 12px 8px 8px; box-shadow: var(--shadow-lg); max-width: min(300px, 80vw); animation: peekIn .25s cubic-bezier(.2,1.3,.4,1); transition: opacity .35s, transform .35s; }
+.peek span { display: flex; flex-direction: column; min-width: 0; }
+.peek small { font-size: 11px; font-weight: 800; color: var(--ink2); }
+.peek b { font-weight: 700; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.peek.out { opacity: 0; transform: translateY(8px); }
+@keyframes peekIn { from { opacity: 0; transform: translateY(14px) scale(.9); } }
 
 /* Lobby */
 .lobby { max-width: 1060px; margin: 0 auto; padding: 14px; display: grid; gap: 14px; grid-template-columns: 1fr; }
@@ -336,3 +347,38 @@ button.pcard.sel:hover { transform: translateY(-16px); }
   .fan .pcard { --cw: 34px; } .seat-hand { height: 50px; } .fan { height: 50px; }
   .my-hand { min-height: 124px; }
 }
+
+/* Account & history */
+.btn.google { --c: #fff; --d: #c9ced6; color: #1f1f1f; border: 2px solid #dadce0; box-shadow: 0 3px 0 #c9ced6; }
+[data-theme="dark"] .btn.google { --c: #1f2330; --d: #0e1016; color: #eef0f8; border-color: #3a4054; }
+.g-logo { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; font: 800 14px Arial, sans-serif; color: #fff;
+  background: conic-gradient(#4285f4 0 25%, #34a853 0 50%, #fbbc05 0 75%, #ea4335 0); flex: none; }
+.btn.tiny .g-logo { width: 16px; height: 16px; font-size: 10px; }
+.acct { display: flex; flex-direction: column; gap: 8px; background: var(--bg2); border-radius: 16px; padding: 12px; }
+.acct .btn.google { width: 100%; }
+.acct-row { display: flex; align-items: center; gap: 10px; }
+.acct-row b { display: block; font: 600 15px var(--head); }
+.acct-row small { color: var(--ink2); font-weight: 700; font-size: 12px; word-break: break-all; }
+.acct-ph { width: 38px; height: 38px; border-radius: 50%; object-fit: cover; }
+.g-dot { width: 10px; height: 10px; border-radius: 50%; background: conic-gradient(#4285f4 0 25%, #34a853 0 50%, #fbbc05 0 75%, #ea4335 0); margin-left: -2px; }
+.history { max-width: 760px; margin: 0 auto; padding: 14px 16px 40px; display: flex; flex-direction: column; gap: 14px; }
+.acct-nudge { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; max-width: none; margin: 0; }
+.hstats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.hstats div { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 12px; text-align: center; box-shadow: var(--shadow); }
+.hstats b { display: block; font: 700 28px var(--head); }
+.hstats small { color: var(--ink2); font-weight: 800; }
+.hper { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.hgame { border-radius: 16px; padding: 10px 12px; color: #fff; display: flex; flex-direction: column; gap: 2px; box-shadow: 0 4px 0 rgba(0,0,0,.15); }
+.hgame .tile-ic { font-size: 26px; flex: none; }
+.hgame .tile-ic.txt { font: 700 20px var(--head); }
+.hgame b { font: 600 15px var(--head); text-shadow: 0 1px 2px rgba(0,0,0,.3); }
+.hgame small { font-weight: 800; opacity: .92; }
+.hlist { display: flex; flex-direction: column; gap: 8px; }
+.hrow { display: flex; gap: 10px; align-items: flex-start; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 10px 12px; }
+.hrow.won { border-color: #fab005; box-shadow: inset 4px 0 0 #fab005; }
+.hic { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; font-size: 22px; flex: none; color: #fff; }
+.hic.txt { font: 700 12px var(--head); }
+.hl1 { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+.hl1 b { font: 600 15px var(--head); }
+.hres { font: 700 13px var(--head); white-space: nowrap; }
+.hl2, .hl3 { font-size: 13px; color: var(--ink2); font-weight: 700; }
