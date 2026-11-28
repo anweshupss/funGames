@@ -1,244 +1,208 @@
-// Bluff: play cards face down claiming a rank; anyone can call "Bluff!" on the last play.
-import { fail, shuffle, removeAll } from '../util.js';
-import { deck, RANKS, rankLabel, rankName, cardEl, cardBack, sortCards, rankOf } from '../cards.js';
-import { h, toast } from '../ui.js';
+// Bluff: play cards face down claiming a rank; anyone may call the bluff.
+import { fail, shuffle, makeDeck, next, RANKS, rk, rankPlural, rankLabel, sortHand } from '../util.js';
+import { h, injectCSS, Stage, wait } from '../ui.js';
+import { cardEl, backEl, handRow } from '../cards.js';
+import { buildTable, fillSeat, dealAnim, flipFrom, sweepTo } from '../table.js';
+import { sfx, banner } from '../fx.js';
 
-export const meta = {
-  id: 'bluff',
-  name: 'Bluff',
-  minPlayers: 2,
-  maxPlayers: 10,
-  blurb: 'Put cards down face-down and lie about them. Call out the liars.',
-  options: [
-    { key: 'decks', label: 'Decks', type: 'select', default: 'auto',
-      choices: [['auto', 'Auto (2 decks for 7+ players)'], ['1', '1 deck'], ['2', '2 decks']] },
-  ],
-  rules: [
-    'All cards are dealt out. Get rid of all of yours to win.',
-    'Whoever starts a round puts 1–4 cards face down and names a rank. Everyone after must play cards "of that rank" or pass.',
-    'You can lie. Anyone can tap "Bluff!" on the most recent play before the next player moves.',
-    'Caught lying? You pick up the whole pile. Called a truthful play? You pick it up. Whoever wins the call starts the next round.',
-    'If everyone passes back to the last player, the pile is cleared and that player starts a new round.',
-    'Your last cards can still be challenged — you win once the next player moves without calling you.',
-  ],
-};
+export function setup(players, opts = {}, { rng = Math.random } = {}) {
+  const copies = opts.decks === '2' || (opts.decks !== '1' && players.length >= 6) ? 2 : 1;
+  const deck = shuffle(makeDeck({ copies }), rng);
+  const hands = Object.fromEntries(players.map((u) => [u, []]));
+  const start = Math.floor(rng() * players.length);
+  deck.forEach((c, i) => hands[players[(start + i) % players.length]].push(c));
+  return { players, copies, hands, pile: [], rank: null, turn: start, last: null, passes: 0, done: null, finishing: null, reveal: null, burned: 0, ev: 0, deal: 1 };
+}
 
-const cur = (st) => st.order[st.turn];
-const withCards = (st) => st.order.filter((u) => st.hands[u].length > 0);
-
-function log(st, t) { st.log.push(t); if (st.log.length > 6) st.log.shift(); }
-
-function nextWithCards(st, from) {
-  const n = st.order.length;
+const live = (s) => s.players.filter((u) => s.hands[u].length > 0 || u === s.finishing);
+function nextTurn(s, from) {
   let i = from;
-  for (let k = 0; k < n; k++) {
-    i = (i + 1) % n;
-    if (st.hands[st.order[i]].length > 0) return i;
-  }
+  for (let k = 0; k < s.players.length; k++) { i = next(i, s.players.length); if (s.hands[s.players[i]].length) return i; }
   return from;
 }
 
-export function setup(players, opts = {}, ctx) {
-  const order = players.map((p) => p.uid);
-  const copies = opts.decks === '2' ? 2 : opts.decks === '1' ? 1 : order.length >= 7 ? 2 : 1;
-  const d = shuffle(deck(copies), ctx.rng);
-  const hands = Object.fromEntries(order.map((u) => [u, []]));
-  d.forEach((c, i) => hands[order[i % order.length]].push(c));
-  return {
-    order, hands, pile: [], rank: null, turn: ctx.rng(order.length),
-    last: null, passes: 0, reveal: null, pendingWin: null, winner: null,
-    burned: 0, log: [], n: 0,
-  };
+export function move(s0, uid, a, { rng = Math.random } = {}) {
+  const s = JSON.parse(JSON.stringify(s0));
+  if (s.done) fail('The game is over.');
+  const me = s.players.indexOf(uid);
+  if (me < 0) fail('You are watching.');
+  if (a.type === 'call') {
+    if (!s.last || s.last.u === uid) fail('Nothing to call.');
+    const liar = s.last.cards.some((c) => rk(c) !== s.last.claim);
+    const picker = liar ? s.last.u : uid;
+    const all = s.pile.flatMap((p) => p.cards);
+    s.hands[picker].push(...all);
+    s.reveal = { cards: s.last.cards, claim: s.last.claim, liar, caller: uid, liarU: s.last.u, picker, n: all.length };
+    s.ev++;
+    if (!liar && s.finishing === s.last.u) { s.done = s.last.u; return s; }
+    if (liar && s.finishing === s.last.u) s.finishing = null;
+    const starter = liar ? uid : s.last.u;
+    Object.assign(s, { pile: [], rank: null, last: null, passes: 0 });
+    s.turn = s.hands[starter].length ? s.players.indexOf(starter) : nextTurn(s, s.players.indexOf(starter));
+    return s;
+  }
+  if (s.turn !== me) fail('Not your turn.');
+  if (s.finishing && s.finishing !== uid) { s.done = s.finishing; s.ev++; return s; }
+  s.reveal = null;
+  if (a.type === 'pass') {
+    if (!s.rank || !s.last) fail('Start the round by playing cards.');
+    s.passes++;
+    s.ev++;
+    s.lastAct = { t: 'pass', u: uid };
+    const others = live(s).filter((u) => u !== s.last.u).length;
+    if (s.passes >= others) {
+      s.burned += s.pile.reduce((t, p) => t + p.cards.length, 0);
+      const starter = s.last.u;
+      Object.assign(s, { pile: [], rank: null, last: null, passes: 0, lastAct: { t: 'clear', u: starter } });
+      s.turn = s.hands[starter].length ? s.players.indexOf(starter) : nextTurn(s, s.players.indexOf(starter));
+    } else s.turn = nextTurn(s, me);
+    return s;
+  }
+  if (a.type !== 'play') fail('Unknown action');
+  const cards = a.cards || [];
+  const max = s.copies === 2 ? 8 : 4;
+  if (cards.length < 1 || cards.length > max) fail(`Play 1 to ${max} cards.`);
+  const hand = s.hands[uid].slice();
+  for (const c of cards) { const i = hand.indexOf(c); if (i < 0) fail('You don’t have that card.'); hand.splice(i, 1); }
+  const claim = s.rank || a.rank;
+  if (!RANKS.includes(claim) || claim.length !== 1) fail('Name a rank.');
+  s.hands[uid] = hand;
+  s.rank = claim;
+  s.pile.push({ u: uid, n: cards.length, cards, claim });
+  s.last = { u: uid, cards, claim };
+  s.passes = 0;
+  s.lastAct = { t: 'play', u: uid, n: cards.length, claim };
+  s.ev++;
+  if (!hand.length) s.finishing = uid;
+  s.turn = nextTurn(s, me);
+  return s;
 }
 
-function newRound(st, starterUid) {
-  st.rank = null;
-  st.last = null;
-  st.passes = 0;
-  let idx = st.order.indexOf(starterUid);
-  if (!st.hands[starterUid].length) idx = nextWithCards(st, idx);
-  st.turn = idx;
+export function result(s) {
+  if (!s.done) return null;
+  return { winners: [s.done], sub: 'Emptied their hand without getting caught', scores: Object.fromEntries(s.players.map((u) => [u, s.hands[u].length])), low: true, emoji: '🤥' };
+}
+export const toAct = (s) => (s.done ? [] : [s.players[s.turn]]);
+export function removePlayer(s0, uid) {
+  const s = JSON.parse(JSON.stringify(s0));
+  const others = s.players.filter((u) => u !== uid && s.hands[u].length);
+  if (others.length <= 1) { s.done = others[0] || null; return s; }
+  // spread their cards to the pile so the game can continue
+  s.burned += s.hands[uid].length;
+  s.hands[uid] = [];
+  if (s.finishing === uid) s.finishing = null;
+  if (s.players[s.turn] === uid) s.turn = nextTurn(s, s.turn);
+  s.ev++;
+  return s;
 }
 
-function settlePendingWin(st) {
-  if (!st.pendingWin) return false;
-  st.winner = st.pendingWin;
-  log(st, `Nobody called it — @${st.winner} is out of cards and wins!`);
-  return true;
-}
+injectCSS('bluff', `
+.bluff-t .tcenter { top: 57%; }
+.bluff-pile { position: relative; width: 120px; height: 120px; }
+.bluff-pile .pcard { position: absolute; left: 50%; top: 50%; --cw: 54px; margin: -38px 0 0 -27px; }
+.claim { background: #fff; color: #222; border-radius: 16px; padding: 6px 12px; font: 600 15px var(--head); box-shadow: 0 3px 8px rgba(0,0,0,.3); position: relative; white-space: nowrap; }
+.claim::after { content: ''; position: absolute; left: 50%; bottom: -7px; border: 7px solid transparent; border-top-color: #fff; border-bottom: 0; transform: translateX(-50%); }
+.round-rank { color: #fff; font: 600 13px var(--head); background: rgba(0,0,0,.3); border-radius: 99px; padding: 3px 10px; }
+.rank-pick { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; width: min(420px, 94vw); }
+.rank-pick .btn { padding: 0; min-width: 0; }
+.rank-pick .btn.on { --c: var(--yellow); --d: var(--yellow-d); color: #3b2a00; }
+.reveal-row { display: flex; gap: 6px; }
+.reveal-row .pcard { --cw: 56px; }
+.reveal-row .pcard.bad { box-shadow: 0 0 0 3px var(--red), 0 0 16px var(--red); }
+.reveal-row .pcard.good { box-shadow: 0 0 0 3px var(--green), 0 0 16px var(--green); }
+.call-btn { --c: #e03131; --d: #a51111; font-size: 22px !important; min-width: 150px; animation: pulseK 1.2s infinite; }
+`);
 
-export function move(st, uid, a, ctx) {
-  if (st.winner) fail('The game is over.');
-  if (!st.order.includes(uid)) fail('You are watching this game.');
-  switch (a.type) {
-    case 'play': {
-      if (cur(st) !== uid) fail('Not your turn.');
-      if (settlePendingWin(st)) break;
-      const cards = Array.isArray(a.cards) ? a.cards : [];
-      if (cards.length < 1 || cards.length > 4) fail('Play 1 to 4 cards.');
-      const rank = st.rank || a.rank;
-      if (!RANKS.includes(rank)) fail('Name a rank to start the round.');
-      if (!removeAll(st.hands[uid], cards)) fail("You don't have those cards.");
-      st.rank = rank;
-      st.pile.push(...cards);
-      st.last = { uid, n: cards.length, cards };
-      st.passes = 0;
-      st.reveal = null;
-      log(st, `@${uid} put down ${cards.length} × ${rankName(rank)}.`);
-      if (!st.hands[uid].length) {
-        st.pendingWin = uid;
-        log(st, `@${uid} has no cards left — call now or they win!`);
-      }
-      st.turn = nextWithCards(st, st.turn);
-      break;
+export function view() {
+  const stage = new Stage();
+  let root, ctx, prev = null, T, sel = [], pickRank = null;
+  const nm = (u) => (u === ctx.me ? 'You' : ctx.name(u));
+
+  function draw(s, { showReveal } = {}) {
+    const me = ctx.me;
+    T = buildTable(root, { order: s.players, me, players: ctx.players, cls: 'bluff-t' });
+    const turnU = s.done ? null : s.players[s.turn];
+    for (const u of s.players) if (u !== me) fillSeat(T.seats[u], { turn: u === turnU, cards: s.hands[u].length, info: s.finishing === u ? 'last cards!' : null });
+    const pileCount = s.pile.reduce((t, p) => t + p.n, 0);
+    const pile = h('div', { class: 'bluff-pile' }, Array.from({ length: Math.min(pileCount, 18) }, (_, i) => {
+      const b = backEl();
+      b.style.transform = `translate(${((i * 37) % 23) - 11}px, ${((i * 53) % 17) - 8 - i * 0.6}px) rotate(${((i * 71) % 60) - 30}deg)`;
+      return b;
+    }));
+    const kids = [];
+    if (showReveal) {
+      const r = s.reveal;
+      kids.push(h('div', { class: 'reveal-row' }, r.cards.map((c) => cardEl(c, { cls: rk(c) === r.claim ? 'good' : 'bad' }))));
+    } else {
+      if (s.last) kids.push(h('div', { class: 'claim' }, `${nm(s.last.u)}: ${s.last.cards.length} × ${s.last.cards.length > 1 ? rankPlural(s.last.claim) : rankLabel(s.last.claim)}`));
+      kids.push(pile);
+      kids.push(h('div', { class: 'round-rank' }, s.rank ? `Round: ${rankPlural(s.rank)} · ${pileCount} in pile` : `${nm(turnU)} start${turnU === me ? '' : 's'} a new round`));
     }
-    case 'pass': {
-      if (cur(st) !== uid) fail('Not your turn.');
-      if (!st.rank || !st.last) fail('You start this round — play at least one card.');
-      if (settlePendingWin(st)) break;
-      st.passes++;
-      st.reveal = null;
-      log(st, `@${uid} passed.`);
-      if (st.passes >= withCards(st).length - 1) {
-        st.burned += st.pile.length;
-        log(st, `Everyone passed. ${st.pile.length} cards are cleared; @${st.last.uid} starts a new round.`);
-        st.pile = [];
-        newRound(st, st.last.uid);
+    T.center.replaceChildren(...kids);
+    // hand
+    const hand = sortHand(s.hands[me] || [], { order: 'SHCD' }).sort((a, b) => RANKS.indexOf(a[0]) - RANKS.indexOf(b[0]));
+    sel = sel.filter((c) => hand.includes(c));
+    const myTurn = ctx.playing && turnU === me;
+    const cw = Math.min(72, Math.max(50, (innerWidth - 40) / 7.5));
+    T.hand.replaceChildren(handRow(hand, { cw, maxWidth: Math.min(innerWidth - 16, 860), render: (c) => cardEl(c, { sel: sel.includes(c), click: (code) => { sel = sel.includes(code) ? sel.filter((x) => x !== code) : [...sel, code]; sfx.play('flip'); draw(s); } }) }));
+    T.meInfo.textContent = ctx.playing ? `${hand.length} cards` : '';
+    T.meBar.classList.toggle('turn-hint', myTurn);
+    const acts = [];
+    if (ctx.playing && s.last && s.last.u !== me && !s.done) acts.push(h('button', { class: 'btn call-btn', onclick: () => { ctx.move({ type: 'call' }, { quiet: true }); } }, 'Bluff!'));
+    if (myTurn) {
+      const max = s.copies === 2 ? 8 : 4;
+      if (!s.rank) {
+        const guess = pickRank || (sel[0] ? sel[0][0] : null);
+        acts.push(h('div', { class: 'rank-pick' }, RANKS.split('').map((r) => h('button', { class: 'btn tiny ' + (guess === r ? 'on' : 'ghost'), onclick: () => { pickRank = r; draw(s); } }, rankLabel(r)))));
+        acts.push(h('button', { class: 'btn green', disabled: !sel.length || sel.length > max || !guess, onclick: () => { const a = { type: 'play', cards: sel, rank: guess }; sel = []; pickRank = null; sfx.play('card'); ctx.move(a); } },
+          sel.length ? `Play ${sel.length} as ${guess ? rankPlural(guess) : '…'}` : 'Select cards'));
       } else {
-        st.turn = nextWithCards(st, st.turn);
+        acts.push(h('button', { class: 'btn green', disabled: !sel.length || sel.length > max, onclick: () => { const a = { type: 'play', cards: sel }; sel = []; sfx.play('card'); ctx.move(a); } },
+          sel.length ? `Play ${sel.length} × ${rankPlural(s.rank)}` : `Select cards to play as ${rankPlural(s.rank)}`));
+        if (s.last) acts.push(h('button', { class: 'btn ghost', onclick: () => ctx.move({ type: 'pass' }) }, 'Pass'));
       }
-      break;
     }
-    case 'call': {
-      if (!st.last) fail('There is nothing to call.');
-      if (st.last.uid === uid) fail("You can't call your own play.");
-      const liar = st.last.cards.some((c) => rankOf(c) !== st.rank);
-      const loser = liar ? st.last.uid : uid;
-      const champ = liar ? uid : st.last.uid;
-      st.reveal = { by: uid, of: st.last.uid, cards: st.last.cards, rank: st.rank, liar };
-      st.hands[loser].push(...st.pile);
-      log(st, liar
-        ? `@${uid} called Bluff — @${st.last.uid} was lying and picks up ${st.pile.length} cards.`
-        : `@${uid} called Bluff — but @${st.last.uid} was honest. @${uid} picks up ${st.pile.length} cards.`);
-      st.pile = [];
-      if (st.pendingWin) {
-        if (!liar) { st.winner = st.pendingWin; log(st, `@${st.winner} wins!`); break; }
-        st.pendingWin = null;
-      }
-      newRound(st, champ);
-      break;
-    }
-    default: fail('Unknown action.');
-  }
-  st.n++;
-  return st;
-}
-
-export function removePlayer(st, uid) {
-  if (st.winner || !st.order.includes(uid)) return st;
-  const wasTurn = cur(st) === uid;
-  st.burned += st.hands[uid].length;
-  st.hands[uid] = [];
-  if (st.pendingWin === uid) st.pendingWin = null;
-  log(st, `@${uid} left; their cards are out of play.`);
-  const left = withCards(st);
-  if (left.length === 1) { st.winner = left[0]; return st; }
-  if (st.last && st.last.uid === uid) { st.burned += st.pile.length; st.pile = []; newRound(st, cur(st) === uid ? st.order[nextWithCards(st, st.turn)] : cur(st)); }
-  else if (wasTurn) st.turn = nextWithCards(st, st.turn);
-  return st;
-}
-
-export function result(st) { return st.winner ? { winners: [st.winner] } : null; }
-export function describe(st, names) { return st.winner ? `${names[st.winner] || 'Someone'} got rid of every card.` : ''; }
-export function toAct(st) { return st.winner ? [] : [cur(st)]; }
-
-// ───────────────────────────── view ─────────────────────────────
-
-const V = { sel: [], rank: null, root: null, vm: null, n: -1 };
-export function reset() { V.sel = []; V.rank = null; V.n = -1; }
-const rerender = () => V.root && render(V.root, V.vm);
-
-export function render(root, vm) {
-  V.root = root; V.vm = vm;
-  const st = vm.state;
-  const me = vm.me;
-  const names = vm.names;
-  const playing = st.order.includes(me);
-  const hand = playing ? st.hands[me] : [];
-  if (st.n !== V.n) {
-    // keep only selected cards that are still in the hand (cards can repeat with two decks)
-    V.n = st.n;
-    const pool = hand.slice();
-    V.sel = V.sel.filter((c) => { const i = pool.indexOf(c); if (i < 0) return false; pool.splice(i, 1); return true; });
-  }
-  const myTurn = !st.winner && cur(st) === me;
-  const starting = myTurn && !st.rank;
-
-  const seats = h('div.seats', null, st.order.map((u) =>
-    h('div', { class: 'seat' + (cur(st) === u && !st.winner ? ' turn' : '') + (u === me ? ' me' : '') },
-      h('span.seat-name', null, names[u] || '—', vm.online[u] === false ? h('i.off', { title: 'offline' }) : null),
-      h('span.seat-meta', null, `${st.hands[u].length} card${st.hands[u].length === 1 ? '' : 's'}`),
-      st.pendingWin === u ? h('span.seat-flag', null, 'last play!') : null)));
-
-  const canCall = playing && st.last && st.last.uid !== me && !st.winner;
-  const center = h('div.bl-center', null,
-    h('div.bl-pile', null, st.pile.length ? cardBack({ count: st.pile.length }) : h('div.pcard.empty', null, 'empty')),
-    h('div.bl-claim', null,
-      st.rank ? h('p.bl-rank', null, 'This round: ', h('b', null, rankName(st.rank))) : h('p.bl-rank', null, 'New round'),
-      st.last ? h('p', null, h('b', null, names[st.last.uid] || 'Someone'), ` put down ${st.last.n} card${st.last.n > 1 ? 's' : ''}`) : null,
-      canCall ? h('button.btn.hot', { onclick: () => vm.act({ type: 'call' }) }, 'Bluff!') : null));
-
-  const reveal = st.reveal ? h('div', { class: 'bl-reveal ' + (st.reveal.liar ? 'liar' : 'honest') },
-    h('p', null, st.reveal.liar ? `${names[st.reveal.of] || 'They'} was bluffing` : `${names[st.reveal.of] || 'They'} told the truth`),
-    h('div.row', null, st.reveal.cards.map((c) => cardEl(c, { small: true })))) : null;
-
-  let status;
-  if (st.winner) status = '';
-  else if (!playing) status = 'You are watching.';
-  else if (starting) status = 'You start: pick cards and a rank.';
-  else if (myTurn) status = `Play cards as ${rankName(st.rank)}, or pass.`;
-  else status = `${names[cur(st)] || 'Someone'}'s turn.`;
-
-  const controls = h('div.actions');
-  if (myTurn) {
-    if (starting) {
-      controls.append(h('div.rank-pick', { role: 'radiogroup', 'aria-label': 'Rank to claim' },
-        RANKS.map((r) => h('button', {
-          class: 'rank-btn' + (V.rank === r ? ' on' : ''), role: 'radio', 'aria-checked': V.rank === r ? 'true' : 'false',
-          onclick: () => { V.rank = r; rerender(); },
-        }, rankLabel(r)))));
-    }
-    const rank = st.rank || V.rank;
-    const n = V.sel.length;
-    controls.append(h('button.btn', {
-      disabled: !n || !rank,
-      onclick: () => { const cards = V.sel.slice(); V.sel = []; V.rank = null; vm.act({ type: 'play', cards, rank }); },
-    }, n && rank ? `Play ${n} as ${rankName(rank)}` : n ? 'Pick a rank' : 'Pick 1–4 cards'));
-    if (!starting) controls.append(h('button.btn.ghost', { onclick: () => { V.sel = []; vm.act({ type: 'pass' }); } }, 'Pass'));
+    T.actions.replaceChildren(...acts);
   }
 
-  const counted = {};
-  const handEl = h('div.p-hand', { 'aria-label': 'Your cards' }, sortCards(hand, 'rank').map((c) => {
-    counted[c] = (counted[c] || 0) + 1;
-    const nth = counted[c];
-    const selCount = V.sel.filter((x) => x === c).length;
-    const selected = nth <= selCount;
-    return cardEl(c, {
-      selected,
-      onClick: () => {
-        if (!myTurn) { toast('Wait for your turn.'); return; }
-        if (selected) { const i = V.sel.lastIndexOf(c); V.sel.splice(i, 1); }
-        else if (V.sel.length >= 4) { toast('Four cards at most.'); return; }
-        else V.sel.push(c);
-        rerender();
-      },
-    });
-  }));
+  async function update(s, skip) {
+    const p = prev;
+    prev = s;
+    if (!skip && !p && (!s.pile.length && s.ev === 0)) {
+      draw(s);
+      T.hand.style.visibility = 'hidden';
+      await dealAnim(T, s.players.filter((u) => (s.hands[u] || []).length), Math.min(13, Math.ceil(52 * s.copies / s.players.length)), { me: ctx.me });
+      T.hand.style.visibility = '';
+      return;
+    }
+    if (skip || !p || s.ev === p.ev) { draw(s); return; }
+    if (s.reveal && (!p.reveal || s.reveal !== p.reveal) && s.ev !== p.ev && (s.pile.length === 0 || s.done)) {
+      const r = s.reveal;
+      sfx.play('flip');
+      draw(s, { showReveal: true });
+      banner(r.liar ? `${nm(r.liarU)} lied! 🤥` : 'Telling the truth! 😇', r.liar ? '' : 'green', 1400);
+      sfx.play(r.liar ? 'cheer' : 'bad');
+      await wait(1700);
+      draw(p);
+      const pileEls = [...T.center.querySelectorAll('.bluff-pile .pcard')];
+      await sweepTo(pileEls, r.picker === ctx.me ? T.hand : T.seats[r.picker], { duration: 480 });
+      banner(`${nm(r.picker)} pick${r.picker === ctx.me ? '' : 's'} up ${r.n}`, 'gold', 1000);
+      draw(s);
+      return;
+    }
+    draw(s);
+    const L = s.lastAct || {};
+    if (L.t === 'play' && s.pile.length > (p.pile.length || 0)) {
+      const els = [...T.center.querySelectorAll('.bluff-pile .pcard')].slice(-L.n);
+      sfx.play('card');
+      await Promise.all(els.map((el, i) => flipFrom(el, L.u === ctx.me ? T.hand : T.seats[L.u], { duration: 340, delay: i * 60 })));
+    } else if (L.t === 'clear') {
+      banner('Everyone passed · pile cleared', 'blue', 1100);
+    } else if (L.t === 'pass') sfx.play('pop');
+  }
 
-  root.replaceChildren(h('div.bluff', null,
-    seats, center, reveal,
-    status ? h('p', { class: 'status' + (myTurn ? ' mine' : '') }, status) : null,
-    controls,
-    playing ? handEl : null,
-    st.log.length ? h('ul.log', null, st.log.slice(-3).map((l) => h('li', null, vm.fmt(l)))) : null));
+  return {
+    render(r, s, c) { if (root !== r) { prev = null; stage.reset(); } root = r; ctx = c; stage.run((skip) => update(s, skip)); },
+    destroy() { stage.reset(); },
+  };
 }

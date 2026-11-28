@@ -1,18 +1,116 @@
 # Game Night
 
-| Game | Players | What it is |
+Play with friends anywhere, with a call running in the background.
+
+**Board & party games**
+
+| Game | Players | Notes |
 | --- | --- | --- |
-| Chess | 2 | Full rules, optional clocks |
-| UNO | 2–10 | Uno rules; **Ruthless** mode follows Uno No Mercy (168 cards, stacking, 7-0, 25-card knockout) |
+| Chess | 2 | Classic 2D, flat 3D or full 3D board (Settings), optional clocks |
+| Catan | 2–4 | Beginner board from the rulebook, real harbours (four 3:1, five 2:1), building-cost card, 2-second dice roll |
+| Splendor | 2–4 | Full 90-card set and 10 nobles, printed cards and gem chips |
+| Jaipur | 2 | Best of three, goods tokens, bonus tokens, camel bonus |
+| Uno | 2–10 | Classic, or **No Mercy** (168 cards, stacking, 7-0, Skip Everyone, Discard All, Colour Roulette, 25-card knockout) |
+
+**Playing cards**
+
+| Game | Players | Notes |
+| --- | --- | --- |
+| Court Piece (Rang) | 4 | Partners opposite, 7 hands wins the deal, Court bonus |
+| Call Break | 4 | Call your hands, spades trump; option: 2+ extra hands counts as a miss |
+| 3-2-5 (Teen Do Paanch) | 3 | 5-3-2 targets rotate; overmakers pull cards next deal |
+| Indian Rummy | 2–6 | 13 cards, wild joker, auto-scoring with each player's best arrangement |
+| Texas Hold'em | 2–9 | No-limit, play chips, side pots, rising blinds |
 | Bluff | 2–10 | Claim a rank, call the liars |
-| Texas Hold'em | 2–9 | No-limit poker with play chips, side pots, rising blinds |
-| Indian Rummy | 2–6 | 13-card points rummy, wild joker, automatic scoring |
-| Jaipur | 2 | Trading duel in the style of Jaipur, best of three |
-| Splendor | 2–4 | Gem engine-builder in the style of Splendor |
-| Catan | 3–4 | Island settling in the style of Catan |
+| 99 | 2–8 | King jumps to 99, J/Q are 10; optional twists (4 reverses, 9 holds, 10 subtracts) |
+| Go Fish | 2–6 | Ask, fish, collect books |
 
-It is a web app. It runs in any browser (Android, iPhone, laptop), installs to the home screen, and can be wrapped into an APK.
+What's in the box: printed cards with real pip layouts and court cards, card dealing and dice animations, opponents' hands shown as fanned cards, a victory celebration, sounds, profile pictures (emoji or your own photo), and light or dark theme.
 
-Each game module exports `meta`, `setup`, `move`, `result`, `describe`, `toAct`, an optional `removePlayer`, and the view functions `render` and `reset`. Register a new game in `js/games/index.js`.
+It's a web app: it runs in any browser, installs to the home screen, and can be wrapped into an APK.
 
-Moves run inside a database transaction, so two players acting at the same moment can't corrupt a game. Engines are pure functions of the state, which makes them testable in Node without a browser.
+---
+
+## Update your site (you already have Firebase set up)
+
+Your Firebase settings are already in `js/config.js` and `database.rules.json` is unchanged, so nothing needs doing in Firebase.
+
+**GitHub Pages**
+
+1. Open your repository on github.com → **Add file → Upload files**.
+2. Unzip `game-night.zip` and drag **everything inside** the `gamenight` folder (including the `css`, `js`, `icons` and `tests` folders) onto the page. Files with the same name are replaced.
+3. Press **Commit changes**. The site updates within a minute or two.
+4. Old files from the previous version that no longer exist (for example `js/games/clash.js`) can stay; nothing loads them. Delete them if you like tidy repos.
+
+**Netlify**: open the project → **Deploys** and drag the `gamenight` folder in.
+
+Open apps pick up the new version the next time they load (close and reopen the app if it still shows the old one).
+
+## Try it on one device
+
+Open your site with `?demo` at the end (for example `https://<you>.github.io/?demo`) in **two separate tabs**. Each tab is a separate player and rooms live on that device only. Without `?demo` you play online through Firebase; add `?as=2` to a second tab to get a second online identity.
+
+## Play
+
+- **Create a room**, then **Invite** shares the link (WhatsApp or anything). Friends can also type the 5-letter code.
+- **Profile**: tap your name on the home screen to change your name and picture (emoji, colour, or a photo).
+- **Settings** (⚙️ or ⋮ → Settings): light/dark theme, chess board style, card table colour, sound.
+- **Seating**: the host uses ▲▼ in the lobby to set the order. In Court Piece, seats 1 & 3 and 2 & 4 are partners.
+- **Call**: start a call in Meet, Zoom, WhatsApp or Discord, paste the link with **📞 Call**, and everyone gets a **Join call** button. Switch back to the game; the call keeps going.
+- **Chat**: 💬 opens the chat. Emoji reactions float up from your seat.
+- If the host drops out, the next person who joined becomes host. The host can **⋮ → Remove a player from this game** if someone disconnects.
+
+**Game tips**
+
+- **Chess**: tap a piece then a square, or drag it. Legal squares light up.
+- **Cards**: tap a card to lift it, tap again to play it. Cards you can't play are dimmed.
+- **Catan**: during setup the board glows where you can build. On your turn choose Road / Settlement / City to light up the legal spots. The building-cost card highlights what you can afford. Trade with the bank (your best harbour rate is shown) or offer trades to players.
+- **Rummy**: select cards and tap **Group**, or use **Auto-arrange**. Labels show which groups are valid. Declare when everything is grouped.
+- **3-2-5**: if you made extra hands last deal, you pull a face-down card from someone who fell short and give one back.
+
+**Install it like an app**: Android Chrome → menu ⋮ → **Install app**. iPhone Safari → Share → **Add to Home Screen**.
+
+## Android APK (optional)
+
+1. Go to **pwabuilder.com**, paste your site's address, and start.
+2. **Package for stores → Android → Generate package**, keep the suggested settings.
+3. Install the `.apk` from the download; keep the signing key for future updates.
+4. To hide the address bar, add PWABuilder's `assetlinks.json` to your site at `.well-known/assetlinks.json` (on GitHub Pages: create the file with **Add file → Create new file**; the included `.nojekyll` makes GitHub serve it).
+
+The APK loads your hosted site, so site updates reach every APK user automatically.
+
+Google is rolling out developer verification for sideloaded apps (from September 2026 in a few countries, planned globally in 2027). A free limited-distribution account covers up to 20 devices. The home-screen install is not affected.
+
+## Good to know
+
+- **Cheating**: every device holds the full game state and the app only shows you your own cards. Someone with browser developer tools could peek. It's built for friends.
+- **Free-tier limits**: if you ever exceed them, Firebase switches the database off rather than charging you.
+- **Old rooms** take a few kilobytes. Delete them anytime in Realtime Database → Data.
+
+## Troubleshooting
+
+| What you see | Fix |
+| --- | --- |
+| "Anonymous sign-in is switched off" | Firebase → Authentication → Sign-in method → enable Anonymous. |
+| "The database refused access" | Paste `database.rules.json` into Realtime Database → Rules and Publish. |
+| Sign-in fails only on your site's address | Add the site's domain under Authentication → Settings → Authorized domains. |
+| Still seeing the old version | Close the app or tab fully and reopen it. |
+| 3D chess doesn't show | The device has no WebGL; the app falls back to flat 3D automatically. |
+
+## For tinkerers
+
+```
+index.html             app shell + loading dice
+css/app.css            core styles (themes, table, cards)
+js/config.js           Firebase settings
+js/app.js              profiles, rooms, lobby, chat, call link, game screen, celebrations
+js/net.js              Firebase back end + same-device demo back end (same API)
+js/ui.js, fx.js        DOM helpers, sheets; dice, confetti, sounds
+js/cards.js, table.js  printed playing cards; seats, dealing and fly animations
+js/avatars.js          profile pictures
+js/games/catalog.js    names, options and rules for every game
+js/games/<game>.js     one file per game: rules engine + view (+ chess3d.js, trick.js)
+tests/                 rules tests: node tests/run-all.js
+```
+
+Each game module exports `setup`, `move`, `result`, `toAct`, an optional `removePlayer`, and `view()`. Engines are pure functions of the state, so the tests run them in Node with random bots. Moves run inside a database transaction, so two players acting at once can't corrupt a game.

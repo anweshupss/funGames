@@ -1,606 +1,560 @@
-// Chess: full rules (castling, en passant, promotion, check/mate, stalemate,
-// threefold repetition, fifty-move rule, insufficient material) + optional clocks.
-import { fail } from '../util.js';
-import { h, confirmBox } from '../ui.js';
+// Chess: full rules engine + three board styles (classic 2D, flat 3D, WebGL 3D).
+import { fail, shuffle } from '../util.js';
+import { h, injectCSS, svgURL, sheet, confirmBox, fmtTime } from '../ui.js';
+import { avatarEl } from '../avatars.js';
+import { sfx, banner } from '../fx.js';
 
-export const meta = {
-  id: 'chess',
-  name: 'Chess',
-  minPlayers: 2,
-  maxPlayers: 2,
-  blurb: 'Two players, full rules, optional clock.',
-  options: [
-    { key: 'clock', label: 'Clock', type: 'select', default: 'none',
-      choices: [['none', 'No clock'], ['3+2', '3 min + 2 s'], ['5+0', '5 min'], ['10+0', '10 min'], ['15+10', '15 min + 10 s']] },
-    { key: 'color', label: 'Colours', type: 'select', default: 'random',
-      choices: [['random', 'Random'], ['first', 'First player takes White']] },
-  ],
-  rules: [
-    'Tap a piece to see where it can go, then tap the square.',
-    'Pawns reaching the last rank promote — you pick the piece.',
-    'Draws are automatic for stalemate, threefold repetition, 50 moves without a capture or pawn move, and too little material to mate.',
-    'With a clock, it starts after White\'s first move. Run out of time and you lose.',
-  ],
-};
-
-// ───────────────────────────── engine ─────────────────────────────
-
-export const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-const N_OFF = [[-2, -1], [-2, 1], [-1, -2], [-1, 2], [1, -2], [1, 2], [2, -1], [2, 1]];
-const K_OFF = [[-1, -1], [-1, 0], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 0], [1, 1]];
-const B_DIR = [[-1, -1], [-1, 1], [1, -1], [1, 1]];
-const R_DIR = [[-1, 0], [1, 0], [0, -1], [0, 1]];
-const Q_DIR = [...B_DIR, ...R_DIR];
-
-export const sqName = (i) => 'abcdefgh'[i & 7] + (8 - (i >> 3));
-export const sqIndex = (n) => (8 - Number(n[1])) * 8 + 'abcdefgh'.indexOf(n[0]);
+// ───────────────────────── engine ─────────────────────────
+// Board: 64 chars, index 0 = a8 … 63 = h1. Uppercase = White, '.' = empty.
+const START = 'rnbqkbnrpppppppp................................PPPPPPPPRNBQKBNR';
 const colorOf = (p) => (p === '.' ? null : p === p.toUpperCase() ? 'w' : 'b');
-const opp = (c) => (c === 'w' ? 'b' : 'w');
+const other = (c) => (c === 'w' ? 'b' : 'w');
+const Rw = (i) => i >> 3, Cl = (i) => i & 7;
+export const sqName = (i) => 'abcdefgh'[Cl(i)] + (8 - Rw(i));
+const inB = (r, c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+const KN = [[-2, -1], [-2, 1], [-1, -2], [-1, 2], [1, -2], [1, 2], [2, -1], [2, 1]];
+const KG = [[-1, -1], [-1, 0], [-1, 1], [0, -1], [0, 1], [1, -1], [1, 0], [1, 1]];
+const DG = [[-1, -1], [-1, 1], [1, -1], [1, 1]], OR = [[-1, 0], [1, 0], [0, -1], [0, 1]];
 
-export function parseFEN(fen) {
-  const [placement, turn, castling, ep, half, full] = fen.trim().split(/\s+/);
-  const board = [];
-  for (const ch of placement.replace(/\//g, '')) {
-    if (/\d/.test(ch)) for (let k = 0; k < Number(ch); k++) board.push('.');
-    else board.push(ch);
-  }
-  return {
-    board, turn,
-    castling: !castling || castling === '-' ? '' : castling,
-    ep: !ep || ep === '-' ? -1 : sqIndex(ep),
-    half: Number(half || 0), full: Number(full || 1),
-  };
-}
-
-export function toFEN(p) {
-  let s = '';
-  for (let r = 0; r < 8; r++) {
-    let e = 0;
-    for (let f = 0; f < 8; f++) {
-      const c = p.board[r * 8 + f];
-      if (c === '.') e++;
-      else { if (e) { s += e; e = 0; } s += c; }
-    }
-    if (e) s += e;
-    if (r < 7) s += '/';
-  }
-  return `${s} ${p.turn} ${p.castling || '-'} ${p.ep < 0 ? '-' : sqName(p.ep)} ${p.half} ${p.full}`;
-}
-
-function attacked(board, sq, by) {
-  const r = sq >> 3, f = sq & 7;
-  const inB = (rr, ff) => rr >= 0 && rr < 8 && ff >= 0 && ff < 8;
-  if (by === 'w') {
-    for (const df of [-1, 1]) if (inB(r + 1, f + df) && board[(r + 1) * 8 + f + df] === 'P') return true;
-  } else {
-    for (const df of [-1, 1]) if (inB(r - 1, f + df) && board[(r - 1) * 8 + f + df] === 'p') return true;
-  }
+function attacked(b, sq, by) {
+  const r = Rw(sq), c = Cl(sq);
+  const at = (rr, cc) => (inB(rr, cc) ? b[rr * 8 + cc] : null);
   const up = by === 'w';
-  const N = up ? 'N' : 'n', K = up ? 'K' : 'k', B = up ? 'B' : 'b', R = up ? 'R' : 'r', Q = up ? 'Q' : 'q';
-  for (const [dr, df] of N_OFF) if (inB(r + dr, f + df) && board[(r + dr) * 8 + f + df] === N) return true;
-  for (const [dr, df] of K_OFF) if (inB(r + dr, f + df) && board[(r + dr) * 8 + f + df] === K) return true;
-  for (const [dr, df] of B_DIR) {
-    let rr = r + dr, ff = f + df;
-    while (inB(rr, ff)) {
-      const c = board[rr * 8 + ff];
-      if (c !== '.') { if (c === B || c === Q) return true; break; }
-      rr += dr; ff += df;
-    }
-  }
-  for (const [dr, df] of R_DIR) {
-    let rr = r + dr, ff = f + df;
-    while (inB(rr, ff)) {
-      const c = board[rr * 8 + ff];
-      if (c !== '.') { if (c === R || c === Q) return true; break; }
-      rr += dr; ff += df;
-    }
-  }
-  return false;
+  const P = up ? 'P' : 'p', N = up ? 'N' : 'n', K = up ? 'K' : 'k', B = up ? 'B' : 'b', Rk = up ? 'R' : 'r', Q = up ? 'Q' : 'q';
+  const pr = up ? r + 1 : r - 1;
+  if (at(pr, c - 1) === P || at(pr, c + 1) === P) return true;
+  for (const [dr, dc] of KN) if (at(r + dr, c + dc) === N) return true;
+  for (const [dr, dc] of KG) if (at(r + dr, c + dc) === K) return true;
+  const ray = (dirs, a, q) => dirs.some(([dr, dc]) => {
+    let rr = r + dr, cc = c + dc;
+    while (inB(rr, cc)) { const p = b[rr * 8 + cc]; if (p !== '.') return p === a || p === q; rr += dr; cc += dc; }
+    return false;
+  });
+  return ray(DG, B, Q) || ray(OR, Rk, Q);
 }
+const kingSq = (b, col) => b.indexOf(col === 'w' ? 'K' : 'k');
+export const inCheck = (st, col = st.turn) => attacked(st.b, kingSq(st.b, col), other(col));
 
-const kingSq = (board, c) => board.indexOf(c === 'w' ? 'K' : 'k');
-export function inCheck(p, c = p.turn) {
-  const k = kingSq(p.board, c);
-  return k >= 0 && attacked(p.board, k, opp(c));
-}
-
-function pseudoMoves(p) {
-  const { board, turn } = p;
-  const them = opp(turn);
-  const moves = [];
-  const add = (from, to, extra) => moves.push(extra ? { from, to, ...extra } : { from, to });
+function pseudo(st, col) {
+  const b = st.b, out = [];
   for (let i = 0; i < 64; i++) {
-    const pc = board[i];
-    if (pc === '.' || colorOf(pc) !== turn) continue;
-    const r = i >> 3, f = i & 7, t = pc.toLowerCase();
+    const p = b[i];
+    if (p === '.' || colorOf(p) !== col) continue;
+    const r = Rw(i), c = Cl(i), t = p.toLowerCase();
+    const free = (j) => b[j] === '.';
+    const foe = (j) => b[j] !== '.' && colorOf(b[j]) !== col;
     if (t === 'p') {
-      const dir = turn === 'w' ? -1 : 1;
-      const startR = turn === 'w' ? 6 : 1;
-      const promoR = turn === 'w' ? 0 : 7;
-      const r1 = r + dir;
-      if (r1 < 0 || r1 > 7) continue;
-      const one = r1 * 8 + f;
-      if (board[one] === '.') {
-        if (r1 === promoR) for (const pr of 'qrbn') add(i, one, { promo: pr });
-        else {
-          add(i, one);
-          const two = (r + 2 * dir) * 8 + f;
-          if (r === startR && board[two] === '.') add(i, two, { double: true });
-        }
+      const d = col === 'w' ? -1 : 1, start = col === 'w' ? 6 : 1, last = col === 'w' ? 0 : 7;
+      const push = (to, x = {}) => { if (Rw(to) === last) for (const pr of 'qrbn') out.push({ from: i, to, ...x, promo: pr }); else out.push({ from: i, to, ...x }); };
+      const r1 = r + d;
+      if (inB(r1, c) && free(r1 * 8 + c)) {
+        push(r1 * 8 + c);
+        if (r === start && free((r + 2 * d) * 8 + c)) out.push({ from: i, to: (r + 2 * d) * 8 + c, dbl: 1 });
       }
-      for (const df of [-1, 1]) {
-        const ff = f + df;
-        if (ff < 0 || ff > 7) continue;
-        const to = r1 * 8 + ff, tc = board[to];
-        if (tc !== '.' && colorOf(tc) === them) {
-          if (r1 === promoR) for (const pr of 'qrbn') add(i, to, { promo: pr });
-          else add(i, to);
-        } else if (to === p.ep && tc === '.') add(i, to, { ep: true });
+      for (const dc of [-1, 1]) {
+        if (!inB(r1, c + dc)) continue;
+        const to = r1 * 8 + c + dc;
+        if (foe(to)) push(to);
+        else if (to === st.ep) out.push({ from: i, to, ep: 1 });
       }
     } else if (t === 'n' || t === 'k') {
-      for (const [dr, df] of t === 'n' ? N_OFF : K_OFF) {
-        const rr = r + dr, ff = f + df;
-        if (rr < 0 || rr > 7 || ff < 0 || ff > 7) continue;
-        const to = rr * 8 + ff, tc = board[to];
-        if (tc === '.' || colorOf(tc) === them) add(i, to);
+      for (const [dr, dc] of t === 'n' ? KN : KG) {
+        if (!inB(r + dr, c + dc)) continue;
+        const to = (r + dr) * 8 + c + dc;
+        if (free(to) || foe(to)) out.push({ from: i, to });
       }
       if (t === 'k') {
-        const cr = p.castling;
-        if (turn === 'w' && i === 60) {
-          if (cr.includes('K') && board[61] === '.' && board[62] === '.' && board[63] === 'R'
-            && !attacked(board, 60, them) && !attacked(board, 61, them) && !attacked(board, 62, them)) add(60, 62, { castle: 'K' });
-          if (cr.includes('Q') && board[59] === '.' && board[58] === '.' && board[57] === '.' && board[56] === 'R'
-            && !attacked(board, 60, them) && !attacked(board, 59, them) && !attacked(board, 58, them)) add(60, 58, { castle: 'Q' });
-        }
-        if (turn === 'b' && i === 4) {
-          if (cr.includes('k') && board[5] === '.' && board[6] === '.' && board[7] === 'r'
-            && !attacked(board, 4, them) && !attacked(board, 5, them) && !attacked(board, 6, them)) add(4, 6, { castle: 'k' });
-          if (cr.includes('q') && board[3] === '.' && board[2] === '.' && board[1] === '.' && board[0] === 'r'
-            && !attacked(board, 4, them) && !attacked(board, 3, them) && !attacked(board, 2, them)) add(4, 2, { castle: 'q' });
+        const home = col === 'w' ? 60 : 4, opp = other(col);
+        const cs = st.cs || '';
+        if (i === home && !attacked(b, i, opp)) {
+          const [K, Q] = col === 'w' ? ['K', 'Q'] : ['k', 'q'];
+          if (cs.includes(K) && free(i + 1) && free(i + 2) && b[i + 3] === (col === 'w' ? 'R' : 'r') && !attacked(b, i + 1, opp) && !attacked(b, i + 2, opp)) out.push({ from: i, to: i + 2, castle: 'k' });
+          if (cs.includes(Q) && free(i - 1) && free(i - 2) && free(i - 3) && b[i - 4] === (col === 'w' ? 'R' : 'r') && !attacked(b, i - 1, opp) && !attacked(b, i - 2, opp)) out.push({ from: i, to: i - 2, castle: 'q' });
         }
       }
     } else {
-      const dirs = t === 'b' ? B_DIR : t === 'r' ? R_DIR : Q_DIR;
-      for (const [dr, df] of dirs) {
-        let rr = r + dr, ff = f + df;
-        while (rr >= 0 && rr < 8 && ff >= 0 && ff < 8) {
-          const to = rr * 8 + ff, tc = board[to];
-          if (tc === '.') add(i, to);
-          else { if (colorOf(tc) === them) add(i, to); break; }
-          rr += dr; ff += df;
+      const dirs = t === 'b' ? DG : t === 'r' ? OR : [...DG, ...OR];
+      for (const [dr, dc] of dirs) {
+        let rr = r + dr, cc = c + dc;
+        while (inB(rr, cc)) {
+          const to = rr * 8 + cc;
+          if (free(to)) out.push({ from: i, to });
+          else { if (foe(to)) out.push({ from: i, to }); break; }
+          rr += dr; cc += dc;
         }
       }
     }
   }
-  return moves;
+  return out;
 }
 
-export function makeMove(p, m) {
-  const b = p.board.slice();
-  const pc = b[m.from];
-  const t = pc.toLowerCase();
-  const turn = p.turn;
-  let captured = b[m.to];
-  b[m.to] = m.promo ? (turn === 'w' ? m.promo.toUpperCase() : m.promo) : pc;
+function applyRaw(st, m) {
+  const b = st.b.split('');
+  const p = b[m.from], col = colorOf(p), t = p.toLowerCase();
+  let cap = b[m.to] !== '.' ? b[m.to] : null;
+  b[m.to] = m.promo ? (col === 'w' ? m.promo.toUpperCase() : m.promo) : p;
   b[m.from] = '.';
-  if (m.ep) {
-    const capSq = m.to + (turn === 'w' ? 8 : -8);
-    captured = b[capSq];
-    b[capSq] = '.';
-  }
+  if (m.ep) { const s = m.to + (col === 'w' ? 8 : -8); cap = b[s]; b[s] = '.'; }
   if (m.castle) {
-    if (m.to === 62) { b[61] = b[63]; b[63] = '.'; }
-    else if (m.to === 58) { b[59] = b[56]; b[56] = '.'; }
-    else if (m.to === 6) { b[5] = b[7]; b[7] = '.'; }
-    else if (m.to === 2) { b[3] = b[0]; b[0] = '.'; }
+    const row = col === 'w' ? 56 : 0;
+    if (m.castle === 'k') { b[row + 5] = b[row + 7]; b[row + 7] = '.'; } else { b[row + 3] = b[row]; b[row] = '.'; }
   }
-  let cr = p.castling;
-  if (t === 'k') cr = cr.replace(turn === 'w' ? /[KQ]/g : /[kq]/g, '');
-  for (const sq of [m.from, m.to]) {
-    if (sq === 63) cr = cr.replace('K', '');
-    if (sq === 56) cr = cr.replace('Q', '');
-    if (sq === 7) cr = cr.replace('k', '');
-    if (sq === 0) cr = cr.replace('q', '');
-  }
-  return {
-    board: b,
-    turn: opp(turn),
-    castling: cr,
-    ep: m.double ? (m.from + m.to) / 2 : -1,
-    half: t === 'p' || captured !== '.' ? 0 : p.half + 1,
-    full: turn === 'b' ? p.full + 1 : p.full,
-  };
+  let cs = st.cs || '';
+  const strip = (chars) => { for (const ch of chars) cs = cs.replace(ch, ''); };
+  if (t === 'k') strip(col === 'w' ? 'KQ' : 'kq');
+  for (const sq of [m.from, m.to]) { if (sq === 63) strip('K'); if (sq === 56) strip('Q'); if (sq === 7) strip('k'); if (sq === 0) strip('q'); }
+  return { b: b.join(''), cs, ep: m.dbl ? (m.from + m.to) / 2 : -1, cap, pawnOrCap: t === 'p' || !!cap };
 }
 
-export function legalMoves(p) {
-  return pseudoMoves(p).filter((m) => {
-    const n = makeMove(p, m);
-    return !attacked(n.board, kingSq(n.board, p.turn), n.turn);
-  });
+export function legalMoves(st, col = st.turn) {
+  return pseudo(st, col).filter((m) => { const b = applyRaw(st, m).b; return !attacked(b, kingSq(b, col), other(col)); });
 }
 
-export function perft(p, depth) {
-  if (depth === 0) return 1;
-  const ms = legalMoves(p);
-  if (depth === 1) return ms.length;
-  let n = 0;
-  for (const m of ms) n += perft(makeMove(p, m), depth - 1);
-  return n;
-}
-
-export function toSAN(p, m, legal = legalMoves(p)) {
-  let s;
-  if (m.castle) s = m.castle.toLowerCase() === 'k' ? 'O-O' : 'O-O-O';
+function san(st, m, legal) {
+  if (m.castle) return m.castle === 'k' ? 'O-O' : 'O-O-O';
+  const p = st.b[m.from], t = p.toUpperCase();
+  const cap = st.b[m.to] !== '.' || m.ep;
+  let s = '';
+  if (t === 'P') s = cap ? 'abcdefgh'[Cl(m.from)] + 'x' : '';
   else {
-    const pc = p.board[m.from];
-    const t = pc.toUpperCase();
-    const capture = p.board[m.to] !== '.' || !!m.ep;
-    if (t === 'P') {
-      s = (capture ? 'abcdefgh'[m.from & 7] + 'x' : '') + sqName(m.to) + (m.promo ? '=' + m.promo.toUpperCase() : '');
-    } else {
-      const others = legal.filter((o) => o.to === m.to && o.from !== m.from && p.board[o.from] === pc);
-      let dis = '';
-      if (others.length) {
-        const sameFile = others.some((o) => (o.from & 7) === (m.from & 7));
-        const sameRank = others.some((o) => (o.from >> 3) === (m.from >> 3));
-        if (!sameFile) dis = 'abcdefgh'[m.from & 7];
-        else if (!sameRank) dis = String(8 - (m.from >> 3));
-        else dis = sqName(m.from);
-      }
-      s = t + dis + (capture ? 'x' : '') + sqName(m.to);
+    s = t;
+    const twins = legal.filter((o) => o.to === m.to && o.from !== m.from && st.b[o.from] === p);
+    if (twins.length) {
+      if (!twins.some((o) => Cl(o.from) === Cl(m.from))) s += 'abcdefgh'[Cl(m.from)];
+      else if (!twins.some((o) => Rw(o.from) === Rw(m.from))) s += 8 - Rw(m.from);
+      else s += sqName(m.from);
     }
+    if (cap) s += 'x';
   }
-  const n = makeMove(p, m);
-  if (inCheck(n)) s += legalMoves(n).length ? '+' : '#';
+  s += sqName(m.to);
+  if (m.promo) s += '=' + m.promo.toUpperCase();
   return s;
 }
 
-function insufficient(board) {
-  const pcs = board.filter((c) => c !== '.' && c.toLowerCase() !== 'k');
-  if (!pcs.length) return true;
-  if (pcs.length === 1 && 'nNbB'.includes(pcs[0])) return true;
-  if (pcs.every((c) => c.toLowerCase() === 'b')) {
-    const shades = new Set();
-    board.forEach((c, i) => { if (c.toLowerCase() === 'b') shades.add(((i >> 3) + (i & 7)) % 2); });
-    return shades.size === 1;
+// Bare move application, used by perft tests.
+export function play(st, m) { const r = applyRaw(st, m); return { ...st, b: r.b, cs: r.cs, ep: r.ep, turn: other(st.turn) }; }
+
+const posKey = (st) => `${st.b}${st.turn}${st.cs}${st.ep}`;
+
+function insufficient(b) {
+  const pcs = b.replace(/[.kK]/g, '');
+  if (!pcs) return true;
+  if (pcs.length === 1 && /[nNbB]/.test(pcs)) return true;
+  if (/^[bB]+$/.test(pcs)) {
+    const colors = new Set();
+    for (let i = 0; i < 64; i++) if (b[i] === 'b' || b[i] === 'B') colors.add((Rw(i) + Cl(i)) % 2);
+    return colors.size === 1;
   }
   return false;
 }
 
-function repKey(p) {
-  const ep = p.ep >= 0 && pseudoMoves(p).some((m) => m.ep) ? sqName(p.ep) : '-';
-  return p.board.join('') + p.turn + (p.castling || '-') + ep;
-}
-
-function parseClock(c) {
-  if (!c || c === 'none') return null;
-  const [m, s] = c.split('+').map(Number);
-  return { w: m * 60000, b: m * 60000, inc: (s || 0) * 1000, since: 0, running: false };
-}
-
-function timeoutResult(p, loser) {
-  const winner = opp(loser);
-  const material = p.board.some((c) => c !== '.' && colorOf(c) === winner && c.toLowerCase() !== 'k');
-  return material ? { winner, reason: 'timeout' } : { winner: null, reason: 'timeout-draw' };
-}
-
-export function setup(players, opts = {}, ctx) {
-  let [a, b] = players.map((p) => p.uid);
-  if ((opts.color || 'random') === 'random' && ctx.rng(2) === 1) [a, b] = [b, a];
-  const p = parseFEN(START);
-  return {
-    fen: START, w: a, b, moves: [], reps: { [repKey(p)]: 1 },
-    last: null, result: null, drawOffer: null, clock: parseClock(opts.clock),
-  };
-}
-
-export function move(st, uid, a, ctx) {
-  if (st.result) fail('The game is over.');
-  const color = st.w === uid ? 'w' : st.b === uid ? 'b' : null;
-  if (!color) fail('You are watching this game.');
-  const p = parseFEN(st.fen);
-  switch (a.type) {
-    case 'move': {
-      if (p.turn !== color) fail('Not your turn.');
-      if (st.clock && st.clock.running && st.clock[color] - (ctx.now - st.clock.since) <= 0) {
-        st.clock[color] = 0;
-        st.result = timeoutResult(p, color);
-        return st;
-      }
-      const legal = legalMoves(p);
-      const cands = legal.filter((m) => m.from === a.from && m.to === a.to);
-      if (!cands.length) fail('That move is not allowed.');
-      const m = cands.length > 1 ? cands.find((x) => x.promo === (a.promo || 'q')) : cands[0];
-      if (!m) fail('Pick a piece to promote to.');
-      const san = toSAN(p, m, legal);
-      const n = makeMove(p, m);
-      st.fen = toFEN(n);
-      st.moves.push(san);
-      st.last = { from: m.from, to: m.to };
-      st.drawOffer = null;
-      const k = repKey(n);
-      st.reps[k] = (st.reps[k] || 0) + 1;
-      if (st.clock) {
-        if (st.clock.running) st.clock[color] = Math.max(0, st.clock[color] - (ctx.now - st.clock.since)) + st.clock.inc;
-        st.clock.running = true;
-        st.clock.since = ctx.now;
-      }
-      if (!legalMoves(n).length) st.result = inCheck(n) ? { winner: color, reason: 'checkmate' } : { winner: null, reason: 'stalemate' };
-      else if (st.reps[k] >= 3) st.result = { winner: null, reason: 'repetition' };
-      else if (n.half >= 100) st.result = { winner: null, reason: 'fifty' };
-      else if (insufficient(n.board)) st.result = { winner: null, reason: 'material' };
-      return st;
-    }
-    case 'resign':
-      st.result = { winner: opp(color), reason: 'resign', by: color };
-      return st;
-    case 'offerDraw':
-      if (st.drawOffer === opp(color)) st.result = { winner: null, reason: 'agreement' };
-      else st.drawOffer = color;
-      return st;
-    case 'acceptDraw':
-      if (st.drawOffer !== opp(color)) fail('There is no draw offer to accept.');
-      st.result = { winner: null, reason: 'agreement' };
-      return st;
-    case 'declineDraw':
-      if (st.drawOffer !== opp(color)) fail('There is no draw offer.');
-      st.drawOffer = null;
-      return st;
-    case 'flag': {
-      if (!st.clock || !st.clock.running) fail('No clock is running.');
-      const t = p.turn;
-      if (st.clock[t] - (ctx.now - st.clock.since) > 0) fail('Time is not up yet.');
-      st.clock[t] = 0;
-      st.result = timeoutResult(p, t);
-      return st;
-    }
-    default:
-      fail('Unknown action.');
+export function setup(players, opts = {}, { rng = Math.random, now = Date.now() } = {}) {
+  let [w, b] = players;
+  if (opts.colors === 'second' || (opts.colors !== 'first' && rng() < 0.5)) [w, b] = [b, w];
+  const st = { b: START, turn: 'w', cs: 'KQkq', ep: -1, half: 0, full: 1, white: w, black: b, san: [], last: null, cap: { w: '', b: '' }, drawOffer: null, over: null, hist: [], ev: 0 };
+  st.hist = [posKey(st)];
+  if (opts.clock && opts.clock !== 'none') {
+    const [base, inc] = opts.clock.split('+').map(Number);
+    st.clock = { inc: inc * 1000, w: base * 1000, b: base * 1000, t0: null, started: false };
   }
   return st;
 }
 
-export function removePlayer(st, uid) {
-  const color = st.w === uid ? 'w' : st.b === uid ? 'b' : null;
-  if (color && !st.result) st.result = { winner: opp(color), reason: 'abandon', by: color };
+const colOfUid = (st, uid) => (st.white === uid ? 'w' : st.black === uid ? 'b' : null);
+
+function finish(st, result, reason) { st.over = { result, reason }; st.drawOffer = null; }
+
+function timeLeft(st, col, now) {
+  if (!st.clock) return Infinity;
+  const base = st.clock[col];
+  return st.clock.started && st.turn === col && st.clock.t0 != null ? base - (now - st.clock.t0) : base;
+}
+
+export function move(st0, uid, a, { now = Date.now() } = {}) {
+  const st = JSON.parse(JSON.stringify(st0));
+  if (st.over) fail('The game is over.');
+  const me = colOfUid(st, uid);
+  if (a.type === 'flag') {
+    const left = timeLeft(st, st.turn, now);
+    if (left > 0) fail('Time is not up yet.');
+    st.clock[st.turn] = 0;
+    finish(st, st.turn === 'w' ? '0-1' : '1-0', 'time');
+    return st;
+  }
+  if (!me) fail('You are watching this game.');
+  if (a.type === 'resign') { finish(st, me === 'w' ? '0-1' : '1-0', 'resign'); return st; }
+  if (a.type === 'draw') {
+    if (st.drawOffer && st.drawOffer !== me) finish(st, '1/2-1/2', 'agreement');
+    else st.drawOffer = me;
+    return st;
+  }
+  if (a.type === 'decline') { if (st.drawOffer && st.drawOffer !== me) st.drawOffer = null; return st; }
+  if (a.type !== 'move') fail('Unknown action');
+  if (st.turn !== me) fail('Not your turn.');
+  const legal = legalMoves(st);
+  const m = legal.find((x) => x.from === a.from && x.to === a.to && (!x.promo || x.promo === (a.promo || 'q')));
+  if (!m) fail('That move isn’t allowed.');
+  if (st.clock) {
+    if (st.clock.started) {
+      const left = st.clock[me] - (now - st.clock.t0);
+      if (left <= 0) { st.clock[me] = 0; finish(st, me === 'w' ? '0-1' : '1-0', 'time'); return st; }
+      st.clock[me] = left + st.clock.inc;
+    } else if (me === 'w') st.clock.started = true; // clocks start after White's first move
+    st.clock.t0 = now;
+  }
+  const notation = san(st, m, legal);
+  const r = applyRaw(st, m);
+  if (r.cap) st.cap[me] += r.cap.toLowerCase();
+  st.b = r.b; st.cs = r.cs; st.ep = r.ep;
+  st.half = r.pawnOrCap ? 0 : st.half + 1;
+  if (me === 'b') st.full++;
+  st.turn = other(me);
+  st.last = [m.from, m.to];
+  st.drawOffer = st.drawOffer === me ? me : null;
+  st.ev++;
+  const replies = legalMoves(st);
+  const check = inCheck(st);
+  st.san.push(notation + (check ? (replies.length ? '+' : '#') : ''));
+  st.lastFlags = { cap: !!r.cap, check, castle: !!m.castle };
+  st.hist.push(posKey(st));
+  if (!replies.length) finish(st, check ? (me === 'w' ? '1-0' : '0-1') : '1/2-1/2', check ? 'checkmate' : 'stalemate');
+  else if (insufficient(st.b)) finish(st, '1/2-1/2', 'material');
+  else if (st.half >= 100) finish(st, '1/2-1/2', 'fifty');
+  else if (st.hist.filter((k) => k === st.hist[st.hist.length - 1]).length >= 3) finish(st, '1/2-1/2', 'repetition');
   return st;
 }
 
+const REASON = { checkmate: 'Checkmate', resign: 'Resignation', time: 'On time', stalemate: 'Stalemate', material: 'Not enough pieces to mate', fifty: '50-move rule', repetition: 'Threefold repetition', agreement: 'Draw agreed', left: 'Player left' };
 export function result(st) {
-  if (!st.result) return null;
-  return { winners: st.result.winner ? [st[st.result.winner]] : [] };
+  if (!st.over) return null;
+  const { result: r, reason } = st.over;
+  const winners = r === '1-0' ? [st.white] : r === '0-1' ? [st.black] : [];
+  return { winners, sub: REASON[reason] || reason, rows: [['Moves', String(Math.ceil(st.san.length / 2))], ['Result', r.replace('1/2-1/2', '½–½')]] };
+}
+export const toAct = (st) => (st.over ? [] : [st.turn === 'w' ? st.white : st.black]);
+export function removePlayer(st0, uid) {
+  const st = JSON.parse(JSON.stringify(st0));
+  if (!st.over) finish(st, uid === st.white ? '0-1' : '1-0', 'left');
+  return st;
 }
 
-export function describe(st, names) {
-  const r = st.result;
-  if (!r) return '';
-  const nm = (c) => names[st[c]] || (c === 'w' ? 'White' : 'Black');
-  switch (r.reason) {
-    case 'checkmate': return `Checkmate — ${nm(r.winner)} wins.`;
-    case 'resign': return `${nm(r.by)} resigned.`;
-    case 'abandon': return `${nm(r.by)} left the game.`;
-    case 'timeout': return `${nm(opp(r.winner))} ran out of time.`;
-    case 'timeout-draw': return 'Time ran out, but there was no mating material left. Draw.';
-    case 'stalemate': return 'Stalemate. Draw.';
-    case 'repetition': return 'Same position three times. Draw.';
-    case 'fifty': return 'Fifty moves without a capture or pawn move. Draw.';
-    case 'material': return 'Not enough pieces left to checkmate. Draw.';
-    case 'agreement': return 'Draw agreed.';
-    default: return '';
-  }
-}
-
-export function toAct(st) {
-  if (st.result) return [];
-  return [st[parseFEN(st.fen).turn]];
-}
-
-// ───────────────────────────── pieces (original SVG set) ─────────────────────────────
-
-const BASE = '<path d="M22 89h56a5 5 0 0 0 5-5v-2a5 5 0 0 0-5-5H22a5 5 0 0 0-5 5v2a5 5 0 0 0 5 5z"/>';
+// ───────────────────────── piece art ─────────────────────────
+const BASE2D = '<path d="M24 80h52a4 4 0 0 1 4 4v4a4 4 0 0 1-4 4H24a4 4 0 0 1-4-4v-4a4 4 0 0 1 4-4z"/>';
 const SHAPES = {
-  p: '<path d="M41 47C41 59 33 67 29 77h42c-4-10-12-18-12-30z"/><ellipse cx="50" cy="45" rx="14" ry="4.5"/><circle cx="50" cy="29" r="12.5"/>',
-  r: '<path d="M33 35l-2 38h38l-2-38z"/><path d="M26 15h10v8h7v-8h14v8h7v-8h10v20H26z"/><rect x="27" y="70" width="46" height="8" rx="2"/>',
-  b: '<path d="M41 64c0 6-6 10-11 13h40c-5-3-11-7-11-13z"/><ellipse cx="50" cy="62" rx="15" ry="4.5"/><path d="M50 19C36 29 32 44 36 54c3 7 25 7 28 0 4-10 0-25-14-35z"/><path class="ln" d="M56 30l-9 13"/><circle cx="50" cy="14" r="5"/>',
-  n: '<path d="M30 77h42c2-16 1-34-8-48l-1-14-7 7-5-8-4 9c-9 3-17 10-22 19l-6 9c-1 4 1 8 5 8l7-3 7 4c-5 6-8 12-8 19z"/><path class="ln" d="M62 32c5 10 6 24 4 38"/><circle class="dot" cx="40" cy="35" r="3"/>',
-  q: '<path d="M22 31l11 17 3-24 9 22 5-26 5 26 9-22 3 24 11-17-8 34H30z"/><circle cx="22" cy="28" r="5"/><circle cx="36" cy="21" r="5"/><circle cx="50" cy="17" r="5"/><circle cx="64" cy="21" r="5"/><circle cx="78" cy="28" r="5"/><ellipse cx="50" cy="66" rx="21" ry="5"/><path d="M31 68c0 4-3 7-5 9h48c-2-2-5-5-5-9z"/>',
-  k: '<path d="M46 5h8v7h7v8h-7v9h-8v-9h-7v-8h7z"/><path d="M28 42c0-11 12-15 22-9 10-6 22-2 22 9 0 10-8 15-6 23H34c2-8-6-13-6-23z"/><ellipse cx="50" cy="66" rx="19" ry="5"/><path d="M33 68c0 4-4 7-6 9h46c-2-2-6-5-6-9z"/>',
+  p: '<circle cx="50" cy="31" r="13"/><path d="M38 46h24l-3 6h-18z"/><path d="M33 80c2-12 7-22 12-28h10c5 6 10 16 12 28z"/>',
+  r: '<path d="M29 41V20h9v7h8v-7h8v7h8v-7h9v21z"/><path d="M33 41h34l3 39H30z"/><path d="M30 46h40" fill="none"/>',
+  n: '<path d="M30 80c0-10 4-17 10-23-6 1-11 3-15 1-5-2-7-7-5-11l13-19 4-13 7 9c16 2 26 18 25 56z"/><circle cx="37" cy="35" r="2.6" class="dt"/><path d="M48 26c9 6 15 19 15 38" fill="none" class="dl"/>',
+  b: '<circle cx="50" cy="13" r="5"/><path d="M50 18c13 9 15 24 7 35H43c-8-11-6-26 7-35z"/><path d="M53 29l-8 12" fill="none" class="dl"/><path d="M41 53h18l1 5H40z"/><path d="M36 80c1-9 4-16 7-22h14c3 6 6 13 7 22z"/>',
+  q: '<circle cx="24" cy="25" r="5"/><circle cx="37" cy="17" r="5"/><circle cx="50" cy="14" r="5"/><circle cx="63" cy="17" r="5"/><circle cx="76" cy="25" r="5"/><path d="M28 54 24 30l11 14 2-22 8 19 5-23 5 23 8-19 2 22 11-14-4 24z"/><path d="M34 80l4-26h24l4 26z"/>',
+  k: '<path d="M46 6h8v8h8v8h-8v8h-8v-8h-8v-8h8z"/><path d="M30 48c-6-17 6-23 20-15 14-8 26-2 20 15z"/><path d="M33 80l4-32h26l4 32z"/><path d="M36 58h28" fill="none" class="dl"/>',
 };
-export function pieceSVG(pc) {
-  const white = pc === pc.toUpperCase();
-  return `<svg class="piece ${white ? 'pw' : 'pb'}" viewBox="0 0 100 100" aria-hidden="true">${SHAPES[pc.toLowerCase()]}${BASE}</svg>`;
+function piece2D(p) {
+  const w = colorOf(p) === 'w', t = p.toLowerCase();
+  const fill = w ? '#fbfaf6' : '#2b2d33', stroke = w ? '#2b2d33' : '#0d0e11', det = w ? '#2b2d33' : '#e9e6df';
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><style>.dl{stroke:${det};stroke-width:3}.dt{fill:${det};stroke:none}</style>
+<g fill="${fill}" stroke="${stroke}" stroke-width="3.2" stroke-linejoin="round">${SHAPES[t]}${BASE2D}</g></svg>`;
 }
-const PIECE_NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
-
-// ───────────────────────────── view ─────────────────────────────
-
-const V = { sel: null, promo: null, flipped: false, timer: null, flagAt: 0, root: null, vm: null };
-
-export function reset() {
-  V.sel = null; V.promo = null; V.flipped = false; V.flagAt = 0;
-  clearInterval(V.timer); V.timer = null;
+// Flat-3D: chunky, shaded pieces standing up, viewed from the front.
+function piece3D(p) {
+  const w = colorOf(p) === 'w', t = p.toLowerCase();
+  const [l, m, d, o] = w ? ['#ffffff', '#f1ebdf', '#c9bea9', '#8c7f68'] : ['#6b7184', '#3b4050', '#1c1f28', '#0b0c10'];
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -12 100 124"><defs>
+<linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="${m}"/><stop offset=".32" stop-color="${l}"/><stop offset="1" stop-color="${d}"/></linearGradient>
+<radialGradient id="sh" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="rgba(0,0,0,.45)"/><stop offset="1" stop-color="rgba(0,0,0,0)"/></radialGradient></defs>
+<ellipse cx="50" cy="104" rx="40" ry="9" fill="url(#sh)"/>
+<style>.dl{stroke:${w ? '#a3967f' : '#9aa1b8'};stroke-width:3}.dt{fill:${w ? '#5d5444' : '#cfd3df'};stroke:none}</style>
+<g fill="url(#g)" stroke="${o}" stroke-width="3" stroke-linejoin="round">
+<ellipse cx="50" cy="96" rx="33" ry="8"/><path d="M17 88v8c0 4 15 8 33 8s33-4 33-8v-8z"/><ellipse cx="50" cy="88" rx="33" ry="8"/>
+${SHAPES[t].replace(/<path d="M24 80[^"]*"\/>/, '')}</g>
+<path d="M30 30q4-10 10-12" stroke="rgba(255,255,255,${w ? 0.9 : 0.35})" stroke-width="4" fill="none" stroke-linecap="round"/></svg>`;
 }
+export const pieceURL = (p, style = '2d') => svgURL(`chess:${style}:${p}`, () => (style === 'flat' ? piece3D(p) : piece2D(p)));
 
-const VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9 };
-function capturedBy(board, color) {
-  // pieces of the *other* colour missing from the board
-  const start = { p: 8, n: 2, b: 2, r: 2, q: 1 };
-  const other = opp(color);
-  const count = { p: 0, n: 0, b: 0, r: 0, q: 0 };
-  for (const c of board) if (c !== '.' && colorOf(c) === other && c.toLowerCase() !== 'k') count[c.toLowerCase()]++;
-  const list = [];
-  for (const t of ['q', 'r', 'b', 'n', 'p']) for (let i = count[t]; i < start[t]; i++) list.push(t);
-  return list;
-}
-function material(board, color) {
-  let s = 0;
-  for (const c of board) if (c !== '.' && colorOf(c) === color && c.toLowerCase() !== 'k') s += VALUES[c.toLowerCase()];
-  return s;
-}
+// ───────────────────────── view ─────────────────────────
+injectCSS('chess', `
+.chess { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 6px 8px 10px; user-select: none; -webkit-user-select: none; }
+.chess .pbar { width: var(--bw); display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 14px; }
+.chess .pbar.turn { background: color-mix(in srgb, var(--green) 14%, transparent); }
+.chess .pbar b { font: 600 15px var(--head); }
+.chess .pbar .caps { flex: 1; display: flex; flex-wrap: wrap; align-items: center; min-height: 20px; }
+.chess .pbar .caps img { width: 18px; height: 18px; margin-right: -5px; }
+.chess .pbar .adv { font: 700 12px var(--body); color: var(--ink2); margin-left: 8px; }
+.chess .clock { font: 700 18px var(--head); padding: 4px 10px; border-radius: 10px; background: var(--bg2); min-width: 70px; text-align: center; font-variant-numeric: tabular-nums; }
+.chess .clock.run { background: var(--ink); color: var(--bg); }
+.chess .clock.low { background: var(--red); color: #fff; }
+.boardwrap { width: var(--bw); height: var(--bh); position: relative; touch-action: none; flex: none; }
+.board2d { position: absolute; inset: 0; display: grid; grid-template: repeat(8, 1fr) / repeat(8, 1fr); border-radius: 8px; overflow: hidden;
+  box-shadow: 0 0 0 6px #5d3a20, 0 0 0 8px #3a2212, 0 12px 26px rgba(0,0,0,.35); }
+.sq { position: relative; display: grid; place-items: center; }
+.sq.l { background: #efd9b5; } .sq.d { background: #b07a52; }
+.sq.last::before { content: ''; position: absolute; inset: 0; background: rgba(255, 212, 59, .45); }
+.sq.sel::before { content: ''; position: absolute; inset: 0; background: rgba(58, 134, 255, .45); }
+.sq.chk::before { content: ''; position: absolute; inset: 0; background: radial-gradient(circle, rgba(255,40,40,.9), rgba(255,40,40,0) 70%); }
+.sq.tgt::after { content: ''; position: absolute; width: 30%; height: 30%; border-radius: 50%; background: rgba(20, 30, 40, .35); z-index: 3; pointer-events: none; }
+.sq.tgt.cap::after { width: 86%; height: 86%; background: transparent; box-shadow: inset 0 0 0 5px rgba(20, 30, 40, .4); }
+.sq .coord { position: absolute; font: 700 10px var(--body); opacity: .75; pointer-events: none; }
+.sq .coord.f { right: 3px; bottom: 1px; } .sq .coord.r { left: 3px; top: 1px; }
+.sq.l .coord { color: #b07a52; } .sq.d .coord { color: #efd9b5; }
+.pc { position: absolute; inset: 4%; z-index: 2; pointer-events: none; }
+.pc img { width: 100%; height: 100%; display: block; filter: drop-shadow(0 2px 1px rgba(0,0,0,.3)); }
+.drag-ghost { position: fixed; z-index: 999; pointer-events: none; transform: translate(-50%, -60%) scale(1.25); filter: drop-shadow(0 8px 8px rgba(0,0,0,.4)); }
+.drag-ghost img { width: 100%; height: 100%; }
+/* flat 3D */
+.flatstage { position: absolute; inset: 0; perspective: 1100px; perspective-origin: 50% 0%; }
+.flatstage .board2d { inset: auto; left: 0; right: 0; bottom: 16px; height: var(--bw); transform-origin: 50% 100%; transform: rotateX(34deg); transform-style: preserve-3d; overflow: visible;
+  box-shadow: 0 0 0 7px #6b4426, 0 14px 0 7px #3f2715, 0 30px 40px rgba(0,0,0,.35); border-radius: 6px; }
+.flatstage .sq { transform-style: preserve-3d; transform: translateZ(.6px); }
+.flatstage .pc { inset: auto; left: 4%; right: 4%; bottom: 14%; height: 128%; transform-origin: 50% 100%; transform: rotateX(-34deg); }
+.flatstage .pc img { filter: none; }
+.flatstage .sq.tgt::after { transform: translateZ(1px); }
+.board3d { position: absolute; inset: 0; border-radius: 12px; overflow: hidden; }
+.board3d canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+.chess .status { min-height: 22px; font: 600 15px var(--head); color: var(--ink2); text-align: center; }
+.chess .status.check { color: var(--red); }
+.chess .moves { width: var(--bw); display: flex; gap: 6px; overflow-x: auto; font: 700 13px var(--body); color: var(--ink2); padding: 2px 0; scrollbar-width: none; }
+.chess .moves span { flex: none; } .chess .moves span:last-child { color: var(--ink); }
+.chess .acts { display: flex; gap: 8px; }
+.promo-pick { display: flex; gap: 10px; justify-content: center; }
+.promo-pick button { width: 70px; height: 70px; border-radius: 16px; border: 2px solid var(--line); background: var(--bg2); padding: 6px; }
+.promo-pick img { width: 100%; height: 100%; }
+`);
 
-function fmtClock(ms) {
-  ms = Math.max(0, ms);
-  const t = Math.ceil(ms / 1000);
-  if (ms < 10000) return (ms / 1000).toFixed(1);
-  return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
-}
+export function view() {
+  let root, st, ctx, sel = null, style = null, b3d = null, lastEv = -1, clockTimer = null, els = {}, flagSent = false;
 
-function clockLeft(st, c, now) {
-  if (!st.clock) return null;
-  const p = parseFEN(st.fen);
-  let left = st.clock[c];
-  if (st.clock.running && !st.result && p.turn === c) left -= now - st.clock.since;
-  return left;
-}
+  const myCol = () => (st ? colOfUid(st, ctx.me) : null);
+  const flip = () => myCol() === 'b';
+  const legalFrom = (sq) => (st && !st.over && st.turn === myCol() ? legalMoves(st).filter((m) => m.from === sq) : []);
 
-export function render(root, vm) {
-  V.root = root; V.vm = vm;
-  const st = vm.state;
-  const p = parseFEN(st.fen);
-  const mine = st.w === vm.me ? 'w' : st.b === vm.me ? 'b' : null;
-  const bottom = mine ? mine : V.flipped ? 'b' : 'w';
-  const top = opp(bottom);
-  const myTurn = mine && p.turn === mine && !st.result;
-  const legal = myTurn ? legalMoves(p) : [];
-  if (V.sel != null && !legal.some((m) => m.from === V.sel)) V.sel = null;
-  const targets = new Set(legal.filter((m) => m.from === V.sel).map((m) => m.to));
-  const checkSq = inCheck(p) ? kingSq(p.board, p.turn) : -1;
+  async function tryMove(from, to) {
+    const ms = legalFrom(from).filter((m) => m.to === to);
+    if (!ms.length) return false;
+    let promo;
+    if (ms[0].promo) {
+      promo = await new Promise((res) => {
+        let done = false;
+        const pick = h('div', { class: 'promo-pick' }, ['q', 'r', 'b', 'n'].map((p) => h('button', { onclick: () => { done = true; res(p); sh.close(); } },
+          h('img', { src: pieceURL(myCol() === 'w' ? p.toUpperCase() : p, style === 'flat' ? 'flat' : '2d') }))));
+        const sh = sheet({ title: 'Promote to…', body: pick, onClose: () => { if (!done) res(null); } });
+      });
+      if (!promo) return true;
+    }
+    sel = null;
+    paint();
+    ctx.move({ type: 'move', from, to, promo });
+    return true;
+  }
 
-  const order = [...Array(64).keys()];
-  if (bottom === 'b') order.reverse();
+  function tap(sq) {
+    if (!st || st.over || !ctx.playing) return;
+    const p = st.b[sq];
+    if (sel != null && sel !== sq && legalFrom(sel).some((m) => m.to === sq)) { tryMove(sel, sq); return; }
+    if (p !== '.' && colorOf(p) === myCol()) { sel = sel === sq ? null : sq; if (st.turn !== myCol() && sel != null) ctx.toast('Wait for your turn'); sfx.play('flip'); }
+    else sel = null;
+    paint();
+  }
 
-  const board = h('div.cb-board', { role: 'grid', 'aria-label': 'Chess board' });
-  for (const i of order) {
-    const r = i >> 3, f = i & 7;
-    const light = (r + f) % 2 === 0;
-    const pc = p.board[i];
-    const cls = ['cb-sq', light ? 'l' : 'd'];
-    if (st.last && (st.last.from === i || st.last.to === i)) cls.push('last');
-    if (V.sel === i) cls.push('sel');
-    if (targets.has(i)) cls.push(pc === '.' ? 'dot' : 'ring');
-    if (i === checkSq) cls.push('check');
-    const sq = h('div', {
-      class: cls.join(' '),
-      role: 'gridcell',
-      'aria-label': `${sqName(i)}${pc !== '.' ? ' ' + (colorOf(pc) === 'w' ? 'white ' : 'black ') + PIECE_NAME[pc.toLowerCase()] : ''}`,
-      dataset: { sq: i },
+  // Drag support (2D and flat): pointerdown on own piece, drop on any square.
+  function attachDrag(board) {
+    let start = null, ghost = null;
+    board.addEventListener('pointerdown', (e) => {
+      const sqEl = e.target.closest('.sq');
+      if (!sqEl) return;
+      const sq = +sqEl.dataset.sq;
+      start = { sq, x: e.clientX, y: e.clientY, id: e.pointerId, moved: false };
+      board.setPointerCapture?.(e.pointerId);
     });
-    if (pc !== '.') sq.innerHTML = pieceSVG(pc);
-    // coordinates on the edge squares
-    const edgeFile = bottom === 'w' ? r === 7 : r === 0;
-    const edgeRank = bottom === 'w' ? f === 0 : f === 7;
-    if (edgeFile) sq.append(h('span.cb-file', null, 'abcdefgh'[f]));
-    if (edgeRank) sq.append(h('span.cb-rank', null, String(8 - r)));
-    board.append(sq);
+    board.addEventListener('pointermove', (e) => {
+      if (!start || e.pointerId !== start.id) return;
+      const p = st?.b[start.sq];
+      if (!start.moved && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 8 && p && p !== '.' && colorOf(p) === myCol() && !st.over && ctx.playing) {
+        start.moved = true;
+        sel = start.sq; paint();
+        const size = els.wrap.clientWidth / 8;
+        ghost = h('div', { class: 'drag-ghost', style: { width: size + 'px', height: (style === 'flat' ? size * 1.5 : size) + 'px' } }, h('img', { src: pieceURL(p, style === 'flat' ? 'flat' : '2d') }));
+        document.body.appendChild(ghost);
+        const pcEl = board.querySelector(`.sq[data-sq="${start.sq}"] .pc`);
+        if (pcEl) pcEl.style.opacity = '.25';
+      }
+      if (ghost) { ghost.style.left = e.clientX + 'px'; ghost.style.top = e.clientY + 'px'; }
+    });
+    const end = (e) => {
+      if (!start || e.pointerId !== start.id) return;
+      const s0 = start; start = null;
+      if (ghost) {
+        ghost.remove(); ghost = null;
+        const under = document.elementFromPoint(e.clientX, e.clientY)?.closest?.('.sq');
+        const to = under ? +under.dataset.sq : null;
+        if (to == null || to === s0.sq || !legalFrom(s0.sq).some((m) => m.to === to)) { paint(); return; }
+        tryMove(s0.sq, to);
+      } else if (e.type === 'pointerup') tap(s0.sq);
+    };
+    board.addEventListener('pointerup', end);
+    board.addEventListener('pointercancel', end);
   }
-  board.addEventListener('click', (e) => {
-    const el = e.target.closest('.cb-sq');
-    if (el) onSquare(Number(el.dataset.sq), p, legal, mine);
-  });
 
-  const wrap = h('div.cb-wrap', null, board);
-  if (V.promo) {
-    const color = mine;
-    wrap.append(h('div.cb-promo', null,
-      h('p', null, 'Promote to'),
-      h('div.row', null, ['q', 'r', 'b', 'n'].map((t) =>
-        h('button.cb-promo-btn', {
-          'aria-label': PIECE_NAME[t],
-          html: pieceSVG(color === 'w' ? t.toUpperCase() : t),
-          onclick: () => { const { from, to } = V.promo; V.promo = null; V.sel = null; vm.act({ type: 'move', from, to, promo: t }); },
-        }))),
-      h('button.btn.ghost.small', { onclick: () => { V.promo = null; rerender(); } }, 'Cancel')));
+  function layout() {
+    const W = root.clientWidth - 16, H = root.clientHeight - 200;
+    let bw = Math.max(240, Math.min(W, H, 720));
+    let bh = bw;
+    if (style === 'flat') { bw = Math.max(240, Math.min(W - 10, H * 1.15, 720)); bh = bw * 0.9 + 16; }
+    if (style === '3d') { bw = Math.max(260, Math.min(W, 760)); bh = Math.max(260, Math.min(H + 30, bw * 1.05)); }
+    els.box.style.setProperty('--bw', bw + 'px');
+    els.box.style.setProperty('--bh', bh + 'px');
   }
 
-  const panel = (c) => {
-    const uid = st[c];
-    const caps = capturedBy(p.board, c);
-    const diff = material(p.board, c) - material(p.board, opp(c));
-    const isTurn = p.turn === c && !st.result;
-    const left = clockLeft(st, c, vm.now());
-    return h('div', { class: 'cb-player' + (isTurn ? ' turn' : '') },
-      h('span', { class: 'cb-swatch ' + c }),
-      h('span.cb-name', null, vm.names[uid] || '—', uid === vm.me ? h('small', null, ' (you)') : null,
-        vm.online[uid] === false ? h('small.off', null, ' offline') : null),
-      h('span.cb-caps', { 'aria-label': `captured ${caps.length} pieces` },
-        caps.map((t) => h('span', { class: 'cap', html: pieceSVG(c === 'w' ? t : t.toUpperCase()) })),
-        diff > 0 ? h('small', null, ` +${diff}`) : null),
-      left != null ? h('span', { class: 'cb-clock' + (isTurn ? ' run' : '') + (left < 20000 ? ' low' : ''), dataset: { c } }, fmtClock(left)) : null);
-  };
-
-  const controls = h('div.cb-controls');
-  if (mine && !st.result) {
-    if (st.drawOffer === opp(mine)) {
-      controls.append(h('span.note', null, `${vm.names[st[opp(mine)]] || 'Opponent'} offers a draw.`),
-        h('button.btn.small', { onclick: () => vm.act({ type: 'acceptDraw' }) }, 'Accept draw'),
-        h('button.btn.ghost.small', { onclick: () => vm.act({ type: 'declineDraw' }) }, 'Decline'));
-    } else if (st.drawOffer === mine) {
-      controls.append(h('span.note', null, 'Draw offered. Waiting for a reply.'));
+  function build() {
+    style = ctx.prefs.chess || '2d';
+    if (b3d) { b3d.destroy(); b3d = null; }
+    root.innerHTML = '';
+    els = {};
+    els.top = h('div', { class: 'pbar' });
+    els.wrap = h('div', { class: 'boardwrap' });
+    els.bot = h('div', { class: 'pbar' });
+    els.status = h('div', { class: 'status' });
+    els.moves = h('div', { class: 'moves' });
+    els.acts = h('div', { class: 'acts' });
+    els.box = h('div', { class: 'chess' }, els.top, els.wrap, els.bot, els.status, els.moves, els.acts);
+    root.appendChild(els.box);
+    layout();
+    if (style === '3d') {
+      const holder = h('div', { class: 'board3d' });
+      els.wrap.appendChild(holder);
+      import('./chess3d.js').then(({ Board3D }) => {
+        if (!holder.isConnected) return;
+        try {
+          b3d = new Board3D(holder, { onPick: (sq) => tap(sq) });
+          holder.__b3d = b3d;
+          paint();
+        } catch (e) {
+          console.error(e);
+          ctx.toast('3D isn’t supported on this device, showing flat 3D');
+          ctx.prefs.chess = 'flat'; build(); paint();
+        }
+      });
     } else {
-      controls.append(h('button.btn.ghost.small', { onclick: () => vm.act({ type: 'offerDraw' }) }, 'Offer draw'));
-    }
-    controls.append(h('button.btn.ghost.small', {
-      onclick: async () => { if (await confirmBox('Resign?', 'Your opponent wins this game.', 'Resign')) vm.act({ type: 'resign' }); },
-    }, 'Resign'));
-  } else if (!mine) {
-    controls.append(h('span.note', null, 'You are watching.'),
-      h('button.btn.ghost.small', { onclick: () => { V.flipped = !V.flipped; rerender(); } }, 'Flip board'));
-  }
-
-  const status = st.result ? '' :
-    myTurn ? (inCheck(p) ? 'Your move — you are in check.' : 'Your move.') :
-    `${vm.names[st[p.turn]] || 'Opponent'} to move.`;
-
-  const moves = h('ol.cb-moves', { 'aria-label': 'Moves' });
-  for (let i = 0; i < st.moves.length; i += 2) {
-    moves.append(h('li', null, h('b', null, `${i / 2 + 1}.`), ` ${st.moves[i]} `, st.moves[i + 1] || ''));
-  }
-
-  root.replaceChildren(h('div.chess', null,
-    panel(top), wrap, panel(bottom),
-    status ? h('p', { class: 'status' + (myTurn ? ' mine' : '') }, status) : null,
-    controls,
-    st.moves.length ? moves : null));
-  moves.scrollLeft = moves.scrollWidth;
-
-  // live clocks + automatic flag claims
-  clearInterval(V.timer);
-  V.timer = null;
-  if (st.clock && st.clock.running && !st.result) {
-    V.timer = setInterval(() => tick(st, vm), 200);
-  }
-}
-
-function tick(st, vm) {
-  const now = vm.now();
-  for (const el of V.root.querySelectorAll('.cb-clock')) {
-    const left = clockLeft(st, el.dataset.c, now);
-    el.textContent = fmtClock(left);
-    el.classList.toggle('low', left < 20000);
-  }
-  const p = parseFEN(st.fen);
-  const mine = st.w === vm.me || st.b === vm.me;
-  if (mine && clockLeft(st, p.turn, now) <= 0 && Date.now() - V.flagAt > 3000) {
-    V.flagAt = Date.now();
-    vm.act({ type: 'flag' }, { quiet: true });
-  }
-}
-
-function rerender() { if (V.root && V.vm) render(V.root, V.vm); }
-
-function onSquare(i, p, legal, mine) {
-  if (!legal.length) return;
-  if (V.sel != null) {
-    const ms = legal.filter((m) => m.from === V.sel && m.to === i);
-    if (ms.length) {
-      if (ms.some((m) => m.promo)) { V.promo = { from: V.sel, to: i }; rerender(); return; }
-      const from = V.sel;
-      V.sel = null;
-      V.vm.act({ type: 'move', from, to: i });
-      return;
+      els.board = h('div', { class: 'board2d' });
+      if (style === 'flat') els.wrap.appendChild(h('div', { class: 'flatstage' }, els.board));
+      else els.wrap.appendChild(els.board);
+      attachDrag(els.board);
     }
   }
-  const pc = p.board[i];
-  V.sel = pc !== '.' && colorOf(pc) === mine && legal.some((m) => m.from === i) && V.sel !== i ? i : null;
-  rerender();
+
+  function pbar(el, col) {
+    const uid = col === 'w' ? st.white : st.black;
+    const p = ctx.players.find((x) => x.uid === uid) || {};
+    const caps = st.cap[col].split('').sort((a, b) => 'pnbrq'.indexOf(a) - 'pnbrq'.indexOf(b));
+    const val = { p: 1, n: 3, b: 3, r: 5, q: 9 };
+    const adv = st.cap[col].split('').reduce((s, c) => s + val[c], 0) - st.cap[other(col)].split('').reduce((s, c) => s + val[c], 0);
+    let clock = null;
+    if (st.clock) {
+      const left = timeLeft(st, col, ctx.now());
+      const run = !st.over && st.clock.started && st.turn === col;
+      clock = h('div', { class: 'clock' + (run ? ' run' : '') + (left < 20000 ? ' low' : '') }, fmtTime(left));
+    }
+    el.className = 'pbar' + (!st.over && st.turn === col ? ' turn' : '');
+    el.replaceChildren(...[avatarEl(p.av, { size: 32 }),
+      h('b', null, p.uid === ctx.me ? 'You' : p.name || '?'),
+      h('div', { class: 'caps' }, caps.map((c) => h('img', { src: pieceURL(col === 'w' ? c : c.toUpperCase()) })), adv > 0 ? h('span', { class: 'adv' }, '+' + adv) : null),
+      clock].filter(Boolean));
+  }
+
+  function paint() {
+    if (!st || !els.box) return;
+    const fl = flip();
+    pbar(els.top, fl ? 'w' : 'b');
+    pbar(els.bot, fl ? 'b' : 'w');
+    const targets = sel != null ? legalFrom(sel) : [];
+    const chk = !st.over && inCheck(st) ? kingSq(st.b, st.turn) : -1;
+    if (style === '3d') {
+      b3d?.set({ board: st.b, flip: fl, sel, targets: targets.map((m) => m.to), last: st.last, check: chk });
+    } else if (els.board) {
+      const files = 'abcdefgh';
+      const sqs = [];
+      for (let k = 0; k < 64; k++) {
+        const i = fl ? 63 - k : k;
+        const r = Rw(i), c = Cl(i);
+        const p = st.b[i];
+        const t = targets.find((m) => m.to === i);
+        const cls = ['sq', (r + c) % 2 ? 'd' : 'l', st.last?.includes(i) ? 'last' : '', sel === i ? 'sel' : '', t ? 'tgt' : '', t && (p !== '.' || t.ep) ? 'cap' : '', i === chk ? 'chk' : ''].join(' ');
+        const showR = Cl(k) === 0, showF = Rw(k) === 7;
+        sqs.push(h('div', { class: cls, 'data-sq': i },
+          style === '2d' && showR ? h('span', { class: 'coord r' }, 8 - r) : null,
+          style === '2d' && showF ? h('span', { class: 'coord f' }, files[c]) : null,
+          p !== '.' ? h('div', { class: 'pc', 'data-p': p }, h('img', { src: pieceURL(p, style), draggable: 'false' })) : null));
+      }
+      els.board.replaceChildren(...sqs);
+    }
+    // status
+    const me = myCol();
+    let status = '', cls = 'status';
+    if (st.over) status = (result(st).winners[0] === ctx.me ? 'You won · ' : '') + REASON[st.over.reason];
+    else if (chk >= 0) { status = st.turn === me ? 'Check! Protect your king' : 'Check!'; cls += ' check'; }
+    else if (!ctx.playing) status = `${st.turn === 'w' ? 'White' : 'Black'} to move`;
+    else status = st.turn === me ? 'Your move' : 'Waiting for opponent…';
+    if (st.drawOffer && !st.over) status = st.drawOffer === me ? 'Draw offered…' : 'Your opponent offers a draw';
+    els.status.className = cls;
+    els.status.textContent = status;
+    els.moves.replaceChildren(...st.san.map((m, i) => h('span', null, (i % 2 ? '' : `${i / 2 + 1}. `) + m)));
+    els.moves.scrollLeft = 1e6;
+    const acts = [];
+    if (ctx.playing && !st.over) {
+      if (st.drawOffer && st.drawOffer !== me) {
+        acts.push(h('button', { class: 'btn small green', onclick: () => ctx.move({ type: 'draw' }) }, 'Accept draw'));
+        acts.push(h('button', { class: 'btn small ghost', onclick: () => ctx.move({ type: 'decline' }) }, 'Decline'));
+      } else acts.push(h('button', { class: 'btn small ghost', disabled: st.drawOffer === me, onclick: () => ctx.move({ type: 'draw' }) }, '½ Offer draw'));
+      acts.push(h('button', { class: 'btn small ghost', onclick: async () => { if (await confirmBox('Resign this game?', 'Resign')) ctx.move({ type: 'resign' }); } }, '🏳 Resign'));
+    }
+    els.acts.replaceChildren(...acts);
+  }
+
+  function animateLast(prev) {
+    if (!st.last || style === '3d') { if (style === '3d' && st.last) b3d?.animate(st.last[0], st.last[1]); return; }
+    const [from, to] = st.last;
+    const a = els.board.querySelector(`.sq[data-sq="${from}"]`), b = els.board.querySelector(`.sq[data-sq="${to}"]`);
+    const pc = b?.querySelector('.pc');
+    if (!a || !pc) return;
+    const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+    const dx = ra.left - rb.left, dy = ra.top - rb.top;
+    const tf = style === 'flat' ? ' rotateX(-34deg)' : '';
+    pc.animate([{ transform: `translate(${dx}px,${dy}px)${tf}` }, { transform: `translate(0,0)${tf}` }], { duration: 260, easing: 'cubic-bezier(.3,.7,.2,1)' });
+  }
+
+  function tick() {
+    if (!st?.clock || st.over) return;
+    pbar(els.top, flip() ? 'w' : 'b');
+    pbar(els.bot, flip() ? 'b' : 'w');
+    if (!flagSent && st.clock.started && timeLeft(st, st.turn, ctx.now()) <= 0) { flagSent = true; ctx.move({ type: 'flag' }, { quiet: true }); }
+  }
+
+  return {
+    render(r, s, c) {
+      const fresh = root !== r || !els.box || !els.box.isConnected || style !== (c.prefs.chess || '2d');
+      root = r; ctx = c;
+      const prev = st;
+      st = s;
+      if (fresh) { build(); lastEv = st.ev; }
+      else layout();
+      if (sel != null && (st.b[sel] === '.' || colorOf(st.b[sel]) !== myCol())) sel = null;
+      paint();
+      if (st.ev !== lastEv) {
+        flagSent = false;
+        if (prev && st.ev === lastEv + 1) {
+          animateLast(prev);
+          if (st.lastFlags?.check) sfx.play('turn');
+          sfx.play(st.lastFlags?.cap ? 'build' : 'card');
+          if (st.san[st.san.length - 1]?.endsWith('#')) banner('Checkmate!', 'gold');
+          else if (st.lastFlags?.check) banner('Check!', '', 800);
+        }
+        lastEv = st.ev;
+      }
+      if (st.clock && !clockTimer) clockTimer = setInterval(tick, 250);
+      if (!els.resize) { els.resize = () => { if (root?.isConnected) { layout(); b3d?.resize(); } }; addEventListener('resize', els.resize); }
+    },
+    destroy() {
+      clearInterval(clockTimer); clockTimer = null;
+      b3d?.destroy(); b3d = null;
+      if (els.resize) removeEventListener('resize', els.resize);
+    },
+  };
 }

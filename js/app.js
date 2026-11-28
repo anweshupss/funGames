@@ -1,660 +1,606 @@
-// Game Night — app shell: home, rooms, lobby, chat, call link, and the game screen.
-import { APP_NAME } from './config.js';
-import { createNet, hasFirebaseConfig, explainNetError } from './net.js';
-import { h, toast, sheet, confirmBox, chime, buzz, nameify, closeSheet } from './ui.js';
-import { makeCode, randInt } from './util.js';
-import { GAMES, GAME_LIST, defaultOptions } from './games/index.js';
+// App shell: profile, home, rooms, lobby, chat, call link, game screen, celebrations.
+import { h, $, clear, toast, sheet, confirmBox, closeSheets, wait } from './ui.js';
+import { createNet, friendlyError } from './net.js';
+import { avatarEl, EMOJI, COLORS, randomAvatar, pickPhoto } from './avatars.js';
+import { CATALOG, GROUPS, loadGame, defaultOpts } from './games/catalog.js';
+import { sfx, celebrate, floatEmoji, dieEl } from './fx.js';
 
-const $app = document.getElementById('app');
-
-const S = {
-  net: null,
-  netError: null,
-  name: localStorage.getItem('gn_name') || '',
-  sound: localStorage.getItem('gn_sound') !== 'off',
-  code: null,
-  meta: null,
-  players: {},
-  game: null,
-  gameState: null,
-  gameKey: null, // `${startedAt}:${v}` of the parsed state
-  scores: {},
-  chat: [],
-  chatLoaded: false,
-  lastChatKey: '',
-  unread: 0,
-  chatOpen: false,
-  subs: [],
-  shell: null,
-  mounted: null, // startedAt of the game view currently mounted
-  wasMyTurn: false,
-  hiddenResult: null,
-  busy: false,
-  renderQueued: false,
+const app = document.getElementById('app');
+const DEF = { theme: 'light', sound: true, chess: '2d', table: 'green' };
+let prefs = { ...DEF };
+let net = null;
+const R = {
+  code: null, info: null, members: {}, lobby: null, game: null, call: '', chat: {}, unsubs: [],
+  view: null, viewKey: '', mod: null, celebrated: '', myTurn: false, chatOpen: false, seenChat: 0, renderQueued: false,
+  stateCache: { seq: -1, n: -1, s: null },
 };
+window.__gn = R; // handy for debugging and tests
+window.__gnMove = (a, o) => doMove(a, o);
 
-// ───────────────────────────── boot & routing ─────────────────────────────
+// ───────────── prefs & profile ─────────────
+const profStore = () => (net?.mode === 'demo' ? sessionStorage : localStorage);
+const PROF_KEY = 'gn-profile' + (new URLSearchParams(location.search).get('as') || '');
+function loadPrefs() {
+  try { prefs = { ...DEF, ...JSON.parse(localStorage.getItem('gn-prefs') || '{}') }; } catch { prefs = { ...DEF }; }
+  try { Object.assign(prefs, JSON.parse(profStore().getItem(PROF_KEY) || '{}')); } catch { /* fresh */ }
+}
+function savePrefs() {
+  const { name, av, ...rest } = prefs;
+  localStorage.setItem('gn-prefs', JSON.stringify(rest));
+  profStore().setItem(PROF_KEY, JSON.stringify({ name, av }));
+  applyPrefs();
+}
+function applyPrefs() {
+  const dark = prefs.theme === 'dark' || (prefs.theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  document.documentElement.dataset.table = prefs.table;
+  $('meta[name=theme-color]')?.setAttribute('content', dark ? '#12141b' : '#ffffff');
+  sfx.on = prefs.sound;
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyPrefs);
+const profileReady = () => !!(prefs.name && prefs.av);
 
+// ───────────── boot ─────────────
 async function boot() {
-  const q = new URLSearchParams(location.search).get('room');
-  if (q && !location.hash) history.replaceState(null, '', location.pathname + '#/r/' + q.toUpperCase());
-
-  const wantOnline = hasFirebaseConfig() && localStorage.getItem('gn_mode') !== 'demo';
+  const t0 = performance.now();
+  applyPrefs();
   try {
-    S.net = await createNet(wantOnline ? 'online' : 'demo');
+    net = await createNet();
   } catch (e) {
     console.error(e);
-    S.netError = explainNetError(e);
-    S.net = await createNet('demo');
+    return fatal(friendlyError(e));
   }
-  S.net.onConnection((ok) => {
-    const b = document.querySelector('.conn');
-    if (b) b.hidden = ok;
-  });
+  loadPrefs();
+  applyPrefs();
+  const left = 1100 - (performance.now() - t0);
+  if (left > 0) await wait(left);
+  $('#loader')?.classList.add('done');
+  setTimeout(() => $('#loader')?.remove(), 500);
   addEventListener('hashchange', route);
+  net.onConn((ok) => document.body.classList.toggle('offline', !ok));
   route();
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
-  }
+}
+
+function fatal(msg) {
+  $('#loader')?.remove();
+  clear(app).append(h('div', { class: 'fatal' }, h('div', { class: 'fatal-ic' }, '🎲'), h('h2', null, 'Couldn’t start'), h('p', null, msg),
+    h('button', { class: 'btn blue', onclick: () => location.reload() }, 'Try again')));
 }
 
 function route() {
-  const m = location.hash.match(/^#\/r\/([A-Za-z0-9]{4,8})$/);
-  if (m) {
-    const code = m[1].toUpperCase();
-    if (!S.name) { leaveRoomSubs(); renderHome(code); return; }
-    if (S.code !== code) enterRoom(code);
-    else renderRoom();
-  } else {
-    leaveRoomSubs();
-    renderHome();
-  }
+  const m = location.hash.match(/^#\/?r\/([A-Za-z]{4,6})/) || location.hash.match(/^#([A-Za-z]{5})$/);
+  const q = new URLSearchParams(location.search).get('room') || new URLSearchParams(location.search).get('r');
+  const code = (m?.[1] || q || '').toUpperCase();
+  if (!profileReady()) return showProfile(true);
+  if (code) { if (R.code !== code) enterRoom(code); else scheduleRender(); }
+  else { leaveLocal(); showHome(); }
+}
+const go = (code) => { location.hash = code ? '#/r/' + code.toUpperCase() : ''; };
+
+// ───────────── profile screen ─────────────
+function showProfile(first = false) {
+  closeSheets();
+  let av = prefs.av || randomAvatar();
+  const name = h('input', { class: 'name-in', maxlength: 16, placeholder: 'Your name', value: prefs.name || '' });
+  const preview = h('div', { class: 'av-preview' });
+  const grid = h('div', { class: 'emoji-grid' });
+  const colors = h('div', { class: 'color-row' });
+  const paint = () => {
+    preview.replaceChildren(avatarEl(av, { size: 96 }));
+    grid.replaceChildren(...EMOJI.map((e) => h('button', { class: 'emoji-btn' + (av.e === e && !av.p ? ' on' : ''), onclick: () => { av = { e, c: av.c || COLORS[0] }; paint(); } }, e)));
+    colors.replaceChildren(...COLORS.map((c) => h('button', { class: 'color-dot' + (av.c === c && !av.p ? ' on' : ''), style: { background: c }, onclick: () => { av = { e: av.e || EMOJI[0], c }; paint(); } })),
+      h('button', { class: 'btn ghost small', onclick: async () => { const p = await pickPhoto(); if (p) { av = { ...av, p }; paint(); } } }, '📷 Photo'));
+  };
+  paint();
+  const save = () => {
+    const n = name.value.trim().slice(0, 16);
+    if (!n) { toast('Type a name first'); name.focus(); return; }
+    prefs.name = n; prefs.av = av; savePrefs();
+    if (R.code) net.update(`rooms/${R.code}/members/${net.uid}`, { name: n, av }).catch(() => {});
+    route();
+  };
+  clear(app).append(h('main', { class: 'profile' },
+    h('div', { class: 'profile-card' },
+      h('div', { class: 'logo-row' }, logo()),
+      h('h2', null, first ? 'Who’s playing?' : 'Your profile'),
+      preview, name,
+      h('div', { class: 'label' }, 'Pick a picture'), grid,
+      h('div', { class: 'label' }, 'Background'), colors,
+      h('div', { class: 'row gap' },
+        first ? null : h('button', { class: 'btn ghost', onclick: () => route() }, 'Cancel'),
+        h('button', { class: 'btn green grow', onclick: save }, first ? 'Let’s play' : 'Save')))));
+  name.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
 }
 
-// ───────────────────────────── home ─────────────────────────────
+function logo() {
+  return h('div', { class: 'logo' }, h('span', { class: 'logo-dice' }, dieEl(5, 'red'), dieEl(3, 'white')), h('b', null, 'Game Night'));
+}
 
-function renderHome(pendingCode = '') {
-  document.title = APP_NAME;
-  const nameIn = h('input.text', { id: 'name', maxlength: '20', value: S.name, placeholder: 'What should friends call you?', autocomplete: 'nickname' });
-  const codeIn = h('input.text.code-in', {
-    maxlength: '5', value: pendingCode, placeholder: 'CODE', autocomplete: 'off', autocapitalize: 'characters',
-    spellcheck: 'false', 'aria-label': 'Room code',
-    oninput: () => { codeIn.value = codeIn.value.toUpperCase().replace(/[^A-Z0-9]/g, ''); },
-  });
-  const saveName = () => {
-    const n = nameIn.value.trim().slice(0, 20);
-    if (!n) { toast('Type your name first.'); nameIn.focus(); return false; }
-    S.name = n;
-    localStorage.setItem('gn_name', n);
-    return true;
-  };
-  const demo = S.net.kind === 'demo';
-  const switchMode = hasFirebaseConfig()
-    ? h('button.linkish', {
-      onclick: () => { localStorage.setItem('gn_mode', demo ? 'online' : 'demo'); location.reload(); },
-    }, demo ? 'Switch to online play' : 'Switch to demo mode (this device only)')
-    : null;
+// ───────────── home ─────────────
+function showHome() {
+  closeSheets();
+  document.title = 'Game Night';
+  const last = localStorage.getItem('gn-last-room');
+  const codeIn = h('input', { class: 'code-in', maxlength: 5, placeholder: 'CODE', autocapitalize: 'characters', autocomplete: 'off', spellcheck: 'false' });
+  codeIn.addEventListener('input', () => { codeIn.value = codeIn.value.toUpperCase().replace(/[^A-Z]/g, ''); });
+  clear(app).append(
+    h('header', { class: 'topbar home-top' }, logo(), h('div', { class: 'grow' }),
+      h('button', { class: 'chip', onclick: () => showProfile() }, avatarEl(prefs.av, { size: 30 }), h('span', null, prefs.name)),
+      h('button', { class: 'icon-btn', 'aria-label': 'Settings', onclick: settingsSheet }, '⚙️')),
+    h('main', { class: 'home' },
+      h('section', { class: 'hero' },
+        h('h1', null, 'Pull up a chair.'),
+        h('p', null, 'Create a room, send the link to your friends, and pick a game.'),
+        h('div', { class: 'home-actions' },
+          h('button', { class: 'btn big red', onclick: createRoom }, '＋ Create a room'),
+          h('form', { class: 'join-form', onsubmit: (e) => { e.preventDefault(); if (codeIn.value.length >= 4) go(codeIn.value); } },
+            codeIn, h('button', { class: 'btn big blue', type: 'submit' }, 'Join'))),
+        last ? h('button', { class: 'btn ghost small rejoin', onclick: () => go(last) }, `↩ Back to room ${last}`) : null,
+        net.mode === 'demo' ? h('p', { class: 'notice' }, 'Demo mode: rooms live on this device. Open a second tab to play against yourself.') : null),
+      ...GROUPS.map((g) => h('section', { class: 'shelf' }, h('h2', null, g.title),
+        h('div', { class: 'tiles' }, g.ids.map((id) => tile(id)))))));
+}
 
-  $app.replaceChildren(h('div.home', null,
-    h('header.home-head', null,
-      h('div.striker.big', { 'aria-hidden': 'true' }),
-      h('h1', null, APP_NAME),
-      h('p.tagline', null, 'Cards, chess and board games with your friends, wherever they are.')),
-    S.netError ? h('div.notice.err', null, h('b', null, 'Online play isn’t working. '), S.netError) : null,
-    demo ? h('div.notice', null, h('b', null, 'Demo mode. '),
-      hasFirebaseConfig() ? 'Rooms stay on this device.' : 'Online play isn’t set up yet, so rooms stay on this device. Open this page in a second tab to try a game against yourself.') : null,
-    h('label.field', null, h('span', null, 'Your name'), nameIn),
-    h('button.btn.big', { onclick: async (e) => { if (!saveName()) return; e.target.disabled = true; await createRoom(); e.target.disabled = false; } }, 'Create a room'),
-    h('div.or', null, h('span', null, 'or join a friend’s room')),
-    h('form.join', {
-      onsubmit: (e) => {
-        e.preventDefault();
-        if (!saveName()) return;
-        const c = codeIn.value.trim().toUpperCase();
-        if (c.length < 4) { toast('Room codes have 5 letters or numbers.'); codeIn.focus(); return; }
-        if (location.hash === `#/r/${c}`) route(); else location.hash = `#/r/${c}`;
-      },
-    }, codeIn, h('button.btn.dark', { type: 'submit' }, 'Join')),
-    h('footer.home-foot', null, switchMode)));
-  if (pendingCode) nameIn.focus();
+function tile(id, { on, click } = {}) {
+  const m = CATALOG[id];
+  return h(click ? 'button' : 'div', { class: 'tile' + (on ? ' on' : ''), style: { background: m.bg }, onclick: click || null, 'data-id': id },
+    h('span', { class: 'tile-ic' + (m.icon.length > 2 ? ' txt' : '') }, m.icon),
+    h('b', null, m.name),
+    h('small', null, m.min === m.max ? `${m.min} players` : `${m.min}–${m.max} players`));
 }
 
 async function createRoom() {
+  const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
   try {
-    for (let i = 0; i < 8; i++) {
-      const code = makeCode(5);
-      const meta = { createdAt: S.net.now(), hostUid: S.net.uid, gameId: GAME_LIST[0].meta.id, options: defaultOptions(GAME_LIST[0]), callUrl: '' };
-      const res = await S.net.tx(`rooms/${code}/meta`, (cur) => (cur === null ? meta : undefined));
-      if (res.committed && res.val && res.val.hostUid === S.net.uid) { location.hash = `#/r/${code}`; return; }
+    for (let i = 0; i < 6; i++) {
+      const code = Array.from({ length: 5 }, () => A[Math.floor(Math.random() * A.length)]).join('');
+      if (await net.get(`rooms/${code}/info`)) continue;
+      await net.set(`rooms/${code}/info`, { host: net.uid, created: net.ts(), v: 2 });
+      go(code);
+      return;
     }
-    toast('Could not create a room. Try again.');
-  } catch (e) {
-    console.error(e);
-    toast(explainNetError(e), 6000);
-  }
+    toast('Could not make a room, try again', 'err');
+  } catch (e) { toast(friendlyError(e), 'err'); }
 }
 
-// ───────────────────────────── room lifecycle ─────────────────────────────
-
-function leaveRoomSubs() {
-  for (const off of S.subs) { try { off(); } catch { /* ignore */ } }
-  S.subs = [];
-  if (S.mounted && S.game && GAMES[S.game.gameId]) GAMES[S.game.gameId].reset?.();
-  Object.assign(S, {
-    code: null, meta: null, players: {}, game: null, gameState: null, gameKey: null, scores: {},
-    chat: [], chatLoaded: false, lastChatKey: '', unread: 0, chatOpen: false, shell: null, mounted: null,
-    wasMyTurn: false, hiddenResult: null,
-  });
-  closeSheet();
+// ───────────── room ─────────────
+function leaveLocal() {
+  R.unsubs.forEach((f) => { try { f(); } catch { /* */ } });
+  R.unsubs = [];
+  destroyView();
+  Object.assign(R, { code: null, info: null, members: {}, lobby: null, game: null, call: '', chat: {}, chatOpen: false, myTurn: false });
+  document.body.classList.remove('in-game', 'chat-open');
 }
 
 async function enterRoom(code) {
-  leaveRoomSubs();
-  $app.replaceChildren(h('div.splash', null, h('div.striker'), h('p', null, `Opening room ${code}…`)));
-  let meta;
-  try { meta = await S.net.get(`rooms/${code}/meta`); } catch (e) { toast(explainNetError(e), 6000); location.hash = ''; return; }
-  if (!meta) { toast(`There is no room ${code}. Check the code with your friend.`, 4000); location.hash = ''; return; }
-  S.code = code;
-  S.meta = meta;
-  const base = `rooms/${code}`;
-  const uid = S.net.uid;
-  try {
-    const existing = await S.net.get(`${base}/players/${uid}`);
-    await S.net.set(`${base}/players/${uid}`, {
-      name: S.name, joinedAt: existing?.joinedAt || S.net.now(), online: true, sitOut: !!existing?.sitOut,
-    });
-    if (!existing) sysChat('joined the room');
-  } catch (e) { toast(explainNetError(e), 6000); location.hash = ''; return; }
+  leaveLocal();
+  R.code = code;
+  clear(app).append(h('div', { class: 'joining' }, h('div', { class: 'loader-dice' }, dieEl(6, 'red'), dieEl(2, 'white')), h('p', null, `Joining ${code}…`)));
+  let info;
+  try { info = await net.get(`rooms/${code}/info`); } catch (e) { toast(friendlyError(e), 'err'); go(''); return; }
+  if (R.code !== code) return;
+  if (!info) { toast(`Room ${code} doesn’t exist`, 'err'); localStorage.removeItem('gn-last-room'); go(''); return; }
+  localStorage.setItem('gn-last-room', code);
+  const mePath = `rooms/${code}/members/${net.uid}`;
+  const ex = await net.get(mePath).catch(() => null);
+  await net.update(mePath, { name: prefs.name, av: prefs.av, joined: ex?.joined || net.now(), playing: ex?.playing ?? true });
+  R.unsubs.push(net.presence(mePath));
+  const sub = (p, f, o) => R.unsubs.push(net.sub(`rooms/${code}/${p}`, f, o));
+  sub('info', (v) => { R.info = v; scheduleRender(); });
+  sub('members', (v) => { R.members = v || {}; scheduleRender(); });
+  sub('lobby', (v) => { R.lobby = v; scheduleRender(); });
+  sub('game', (v) => { R.game = v; scheduleRender(); });
+  sub('call', (v) => { R.call = v || ''; renderTop(); });
+  sub('chat', (v) => { onChat(v || {}); }, { limit: 60 });
+  buildShell();
+}
 
-  S.subs.push(S.net.presence(`${base}/players/${uid}/online`));
-  S.subs.push(S.net.on(`${base}/meta`, (v) => {
-    if (!v) { toast('This room was closed.'); location.hash = ''; return; }
-    S.meta = v; queueRender();
-  }));
-  S.subs.push(S.net.on(`${base}/players`, (v) => { S.players = v || {}; queueRender(); }));
-  S.subs.push(S.net.on(`${base}/game`, (v) => { S.game = v; parseGame(); queueRender(); }));
-  S.subs.push(S.net.on(`${base}/scores`, (v) => { S.scores = v || {}; queueRender(); }));
-  S.subs.push(S.net.on(`${base}/chat`, (v) => onChat(v), { limitToLast: 80 }));
-  queueRender();
+function scheduleRender() {
+  if (R.renderQueued) return;
+  R.renderQueued = true;
+  requestAnimationFrame(() => { R.renderQueued = false; renderRoom(); });
+}
+
+const memberList = () => Object.entries(R.members || {}).map(([uid, m]) => ({ uid, ...m }))
+  .sort((a, b) => (a.seat ?? 1e9) - (b.seat ?? 1e9) || (a.joined || 0) - (b.joined || 0));
+const online = (m) => m && m.online !== false;
+function hostUid() {
+  const ms = memberList();
+  const h0 = R.info?.host;
+  if (h0 && online(R.members[h0])) return h0;
+  return ms.filter(online).sort((a, b) => (a.joined || 0) - (b.joined || 0))[0]?.uid || h0;
+}
+const isHost = () => hostUid() === net.uid;
+const nameOf = (u) => R.members[u]?.name || 'Player';
+const gameValid = () => R.game && CATALOG[R.game.id] && typeof R.game.s === 'string';
+
+function buildShell() {
+  clear(app).append(
+    h('header', { class: 'topbar room-top' }),
+    h('div', { class: 'room-body' }, h('main', { class: 'room-main' }), h('aside', { class: 'chat' })));
+  renderTop();
+  renderChat();
+}
+
+function renderTop() {
+  const top = $('.room-top');
+  if (!top) return;
+  const ingame = gameValid();
+  const unread = chatUnread();
+  top.replaceChildren(
+    h('button', { class: 'icon-btn', 'aria-label': 'Leave room', onclick: leaveRoom }, '←'),
+    h('div', { class: 'top-title' },
+      ingame ? h('b', null, CATALOG[R.game.id].name) : null,
+      h('button', { class: 'code-chip', onclick: invite, title: 'Invite friends' }, R.code, ' 🔗')),
+    h('div', { class: 'grow' }),
+    h('button', { class: 'btn small call ' + (R.call ? 'green' : 'ghost'), onclick: joinCall }, '📞 ', R.call ? 'Join call' : 'Call'),
+    h('button', { class: 'icon-btn chat-btn', 'aria-label': 'Chat', onclick: toggleChat }, '💬', unread ? h('i', { class: 'dot-n' }, unread > 9 ? '9+' : unread) : null),
+    h('button', { class: 'icon-btn', 'aria-label': 'Menu', onclick: menu }, '⋮'));
 }
 
 async function leaveRoom() {
-  if (!S.code) return;
-  if (!(await confirmBox('Leave this room?', 'You can come back with the same code.', 'Leave'))) return;
-  const code = S.code;
-  const uid = S.net.uid;
-  sysChat('left the room');
-  const subs = S.subs;
-  S.subs = [];
-  for (const off of subs) { try { off(); } catch { /* ignore */ } }
-  try { await S.net.remove(`rooms/${code}/players/${uid}`); } catch { /* ignore */ }
-  location.hash = '';
+  const playing = gameValid() && R.game.players.includes(net.uid) && !R.gameOver;
+  if (playing && !(await confirmBox('Leave the room? Your seat stays saved if you come back.', 'Leave', 'red'))) return;
+  net.update(`rooms/${R.code}/members/${net.uid}`, { online: false }).catch(() => {});
+  go('');
 }
 
-function parseGame() {
-  const g = S.game;
-  if (!g || !GAMES[g.gameId]) { S.gameState = null; S.gameKey = null; return; }
-  const key = `${g.startedAt}:${g.v}`;
-  if (key === S.gameKey) return;
-  try { S.gameState = JSON.parse(g.json); S.gameKey = key; } catch (e) { console.error(e); S.gameState = null; }
-}
-
-// ───────────────────────────── helpers ─────────────────────────────
-
-function playersArr() {
-  return Object.entries(S.players || {})
-    .filter(([, p]) => p && p.name)
-    .map(([uid, p]) => ({ uid, ...p }))
-    .sort((a, b) => (a.joinedAt || 0) - (b.joinedAt || 0));
-}
-
-function effectiveHost() {
-  const ps = playersArr();
-  const host = ps.find((p) => p.uid === S.meta?.hostUid);
-  if (host && host.online !== false) return host.uid;
-  const on = ps.find((p) => p.online !== false);
-  return on ? on.uid : S.meta?.hostUid;
-}
-const amHost = () => effectiveHost() === S.net.uid;
-
-function namesMap() {
-  const names = { ...(S.game?.names || {}) };
-  for (const p of playersArr()) names[p.uid] = p.name;
-  return names;
-}
-
-function onlineMap() {
-  const on = {};
-  for (const [uid, p] of Object.entries(S.players || {})) on[uid] = !!(p && p.name && p.online !== false);
-  for (const uid of S.game?.seats || []) if (!(uid in on)) on[uid] = false;
-  return on;
-}
-
-function gameOptions(G) {
-  const opts = { ...defaultOptions(G) };
-  if (S.meta && S.meta.gameId === G.meta.id) Object.assign(opts, S.meta.options || {});
-  return opts;
-}
-
-const currentGame = () => (S.game ? GAMES[S.game.gameId] : null);
-
-function queueRender() {
-  if (S.renderQueued) return;
-  S.renderQueued = true;
-  requestAnimationFrame(() => { S.renderQueued = false; renderRoom(); });
-}
-
-// ───────────────────────────── chat ─────────────────────────────
-
-function onChat(v) {
-  const msgs = Object.entries(v || {}).map(([k, m]) => ({ k, ...m })).sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
-  if (S.chatLoaded && !S.chatOpen && !isWide()) {
-    S.unread += msgs.filter((m) => m.k > S.lastChatKey && m.uid !== S.net.uid && !m.sys).length;
-  }
-  S.chatLoaded = true;
-  S.chat = msgs;
-  if (msgs.length) S.lastChatKey = msgs[msgs.length - 1].k;
-  renderChat();
-  renderBar();
-}
-
-function sendChat(text) {
-  text = String(text || '').trim().slice(0, 500);
-  if (!text || !S.code) return;
-  S.net.push(`rooms/${S.code}/chat`, { uid: S.net.uid, name: S.name, text, ts: S.net.now() })
-    .catch((e) => toast(explainNetError(e)));
-}
-
-function sysChat(text) {
-  if (!S.code) return;
-  S.net.push(`rooms/${S.code}/chat`, { uid: S.net.uid, name: S.name, text, ts: S.net.now(), sys: true }).catch(() => {});
-}
-
-const isWide = () => matchMedia('(min-width: 980px)').matches;
-
-function setChatOpen(open) {
-  S.chatOpen = open;
-  if (open) S.unread = 0;
-  if (S.shell) S.shell.root.classList.toggle('chat-open', open);
-  renderBar();
-  if (open) {
-    const list = S.shell?.chatList;
-    if (list) list.scrollTop = list.scrollHeight;
-    setTimeout(() => S.shell?.chatInput?.focus(), 60);
-  }
-}
-
-function renderChat() {
-  if (!S.shell) return;
-  const list = S.shell.chatList;
-  const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
-  const fmtTime = (ts) => { try { return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); } catch { return ''; } };
-  list.replaceChildren(...(S.chat.length ? S.chat.map((m) => (m.sys
-    ? h('li.msg.sys', null, `${m.name || 'Someone'} ${m.text}`)
-    : h('li', { class: 'msg' + (m.uid === S.net.uid ? ' mine' : '') },
-      h('span.msg-head', null, h('b', null, m.uid === S.net.uid ? 'You' : (m.name || 'Someone')), h('time', null, fmtTime(m.ts))),
-      h('span.msg-text', null, m.text))))
-    : [h('li.msg.sys', null, 'Say hi. Messages here are seen by everyone in the room.')]));
-  if (nearBottom || S.chatOpen) list.scrollTop = list.scrollHeight;
-}
-
-// ───────────────────────────── call link ─────────────────────────────
-
-function normUrl(raw) {
-  let s = String(raw || '').trim();
-  if (!s) return null;
-  if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+async function invite() {
+  const url = location.origin + location.pathname + '#/r/' + R.code;
+  const text = `Join my Game Night room ${R.code}`;
   try {
-    const u = new URL(s);
-    if (!u.hostname.includes('.')) return null;
-    return u.href;
-  } catch { return null; }
-}
-
-function prettyUrl(u) {
-  try { const x = new URL(u); return (x.hostname.replace(/^www\./, '') + x.pathname).replace(/\/$/, ''); } catch { return u; }
+    if (navigator.share) { await navigator.share({ title: 'Game Night', text, url }); return; }
+  } catch { return; }
+  try { await navigator.clipboard.writeText(`${text}: ${url}`); toast('Invite link copied'); } catch { toast(url); }
 }
 
 function joinCall() {
-  const url = S.meta?.callUrl;
-  if (!url) {
-    if (amHost()) editCall(); else toast('No call link yet. Ask the host to add one.');
-    return;
-  }
-  window.open(url, '_blank', 'noopener');
-  toast('Opening the call. Come back here to play — the call keeps going.', 4000);
+  if (R.call) { window.open(R.call, '_blank', 'noopener'); return; }
+  callSheet();
+}
+function callSheet() {
+  const inp = h('input', { class: 'text-in', placeholder: 'Paste a Meet / Zoom / WhatsApp / Discord link', value: R.call || '' });
+  sheet({
+    title: 'Call link',
+    body: h('div', { class: 'stack' }, h('p', { class: 'muted' }, 'Start a call in your usual app, paste its link here, and everyone gets a Join call button. The call keeps running while you play.'), inp),
+    actions: [
+      R.call ? { label: 'Remove', kind: 'ghost', onClick: () => net.set(`rooms/${R.code}/call`, null) } : null,
+      { label: 'Save', kind: 'green', onClick: () => {
+        const v = inp.value.trim();
+        if (v && !/^https?:\/\//i.test(v)) { toast('That doesn’t look like a link'); return true; }
+        net.set(`rooms/${R.code}/call`, v || null);
+      } },
+    ].filter(Boolean),
+  });
 }
 
-function editCall() {
-  const input = h('input.text', { type: 'url', inputmode: 'url', placeholder: 'meet.google.com/abc-defg-hij', value: S.meta?.callUrl || '' });
-  const save = async (u) => {
-    await S.net.set(`rooms/${S.code}/meta/callUrl`, u);
-    if (u) sysChat('set the call link');
-    close();
+function menu() {
+  const ingame = gameValid();
+  const items = [];
+  if (ingame) items.push(['📖 How to play', () => rulesSheet(R.game.id)]);
+  items.push(['⚙️ Settings', settingsSheet]);
+  items.push(['🔗 Invite friends', invite]);
+  items.push(['📞 Call link', callSheet]);
+  if (ingame && isHost()) {
+    items.push(['🚪 Remove a player from this game', removePlayerSheet]);
+    items.push(['⏹ End game for everyone', async () => { if (await confirmBox('End this game and go back to the lobby?', 'End game')) net.set(`rooms/${R.code}/game`, null); }]);
+  }
+  items.push(['👋 Leave room', leaveRoom]);
+  const sh = sheet({ title: 'Menu', body: h('div', { class: 'menu-list' }, items.map(([t, f]) => h('button', { class: 'menu-item', onclick: () => { sh.close(); f(); } }, t))) });
+}
+
+function rulesSheet(id) {
+  const m = CATALOG[id];
+  sheet({ title: m.name, cls: 'rules', body: h('div', null, h('p', { class: 'muted' }, m.blurb), h('ol', { class: 'rules-list' }, m.rules.map((r) => h('li', null, r)))) });
+}
+
+async function removePlayerSheet() {
+  const mod = R.mod;
+  if (!mod?.removePlayer) { toast('This game can’t continue without a player. End it instead.'); return; }
+  const ps = R.game.players.filter((u) => u !== undefined);
+  const sh = sheet({
+    title: 'Remove who?',
+    body: h('div', { class: 'menu-list' }, ps.map((u) => h('button', {
+      class: 'menu-item', onclick: async () => {
+        sh.close();
+        if (await confirmBox(`Remove ${nameOf(u)} from this game?`, 'Remove')) doMove({ type: '__remove', uid: u });
+      },
+    }, avatarEl(R.members[u]?.av, { size: 28 }), ' ', nameOf(u), online(R.members[u]) ? '' : ' (offline)'))),
+  });
+}
+
+function settingsSheet() {
+  const seg = (key, opts) => h('div', { class: 'seg' }, opts.map(([v, l]) => h('button', {
+    class: prefs[key] === v ? 'on' : '', onclick: (e) => {
+      prefs[key] = v; savePrefs();
+      [...e.target.parentNode.children].forEach((b) => b.classList.toggle('on', b === e.target));
+      scheduleRender(true);
+    },
+  }, l)));
+  sheet({
+    title: 'Settings', cls: 'settings',
+    body: h('div', { class: 'stack' },
+      h('div', { class: 'label' }, 'Theme'), seg('theme', [['light', '☀️ Light'], ['dark', '🌙 Dark'], ['auto', 'Auto']]),
+      h('div', { class: 'label' }, 'Chess board'), seg('chess', [['2d', 'Classic 2D'], ['flat', 'Flat 3D'], ['3d', '3D']]),
+      h('div', { class: 'label' }, 'Card table'), seg('table', [['green', 'Green'], ['blue', 'Blue'], ['red', 'Red'], ['wood', 'Wood']]),
+      h('div', { class: 'label' }, 'Sound'), seg('sound', [[true, '🔊 On'], [false, '🔇 Off']]),
+      h('button', { class: 'btn ghost', onclick: () => { closeSheets(); showProfile(); } }, avatarEl(prefs.av, { size: 24 }), ' Edit name & picture')),
+  });
+}
+
+// ───────────── chat ─────────────
+function chatUnread() {
+  return Object.values(R.chat || {}).filter((m) => (m.ts || 0) > R.seenChat && m.uid !== net.uid).length;
+}
+let chatPrimed = false;
+function onChat(v) {
+  const before = R.chat;
+  R.chat = v;
+  const fresh = Object.entries(v).filter(([k]) => !before[k]).map(([, m]) => m);
+  if (chatPrimed) {
+    for (const m of fresh) {
+      if (isReaction(m.text)) floatEmoji(m.text, document.querySelector(`[data-uid="${m.uid}"] .avatar, [data-uid="${m.uid}"]`));
+      else if (m.uid !== net.uid && !R.chatOpen) { sfx.play('pop'); }
+    }
+  } else {
+    R.seenChat = Math.max(0, ...Object.values(v).map((m) => m.ts || 0));
+    chatPrimed = true;
+  }
+  if (R.chatOpen || matchMedia('(min-width: 1000px)').matches) R.seenChat = Math.max(R.seenChat, ...Object.values(v).map((m) => m.ts || 0));
+  renderChat();
+  renderTop();
+}
+const isReaction = (t) => /^(\p{Extended_Pictographic}|️|‍){1,4}$/u.test(t || '') || t === 'GG';
+
+function renderChat() {
+  const box = $('.chat');
+  if (!box) return;
+  const msgs = Object.entries(R.chat || {}).sort(([a], [b]) => (a < b ? -1 : 1)).map(([, m]) => m);
+  const list = h('div', { class: 'chat-list' }, msgs.length ? msgs.map((m) => h('div', { class: 'msg' + (m.uid === net.uid ? ' me' : '') + (isReaction(m.text) ? ' react' : '') },
+    avatarEl(R.members[m.uid]?.av, { size: 26 }),
+    h('div', null, h('small', null, nameOf(m.uid)), h('p', null, m.text)))) : h('p', { class: 'muted center' }, 'Say hi 👋'));
+  const inp = h('input', { class: 'chat-in', maxlength: 300, placeholder: 'Message…' });
+  const send = (text) => {
+    text = (text || '').trim().slice(0, 300);
+    if (!text) return;
+    net.push(`rooms/${R.code}/chat`, { uid: net.uid, text, ts: net.ts() }).catch((e) => toast(friendlyError(e), 'err'));
   };
-  const { close } = sheet('Call link', [
-    h('p.sheet-text', null, 'Paste a meeting link from Google Meet, Zoom, WhatsApp, Discord or Jitsi. Everyone taps Join call, and the call keeps running in the background while you play.'),
-    input,
-    h('div.row.wrap', null,
-      h('button.btn', { onclick: () => { const u = normUrl(input.value); if (!u) { toast('That doesn’t look like a link.'); return; } save(u); } }, 'Save link'),
-      h('button.btn.ghost', { onclick: () => save(`https://meet.jit.si/GameNight-${S.code}-${makeCode(6)}`) }, 'Make a Jitsi room'),
-      S.meta?.callUrl ? h('button.btn.ghost', { onclick: () => save('') }, 'Remove link') : null),
-    h('p.fine', null, 'Jitsi asks whoever opens a new room first to sign in with Google, GitHub or Facebook. Everyone else just joins.'),
-  ]);
+  box.replaceChildren(
+    h('div', { class: 'chat-head' }, h('b', null, 'Chat'), h('button', { class: 'icon-btn', onclick: toggleChat }, '✕')),
+    list,
+    h('div', { class: 'reacts' }, ['😂', '🔥', '👏', '😱', '😡', '🎉', '🙏', 'GG'].map((e) => h('button', { onclick: () => send(e) }, e))),
+    h('form', { class: 'chat-form', onsubmit: (e) => { e.preventDefault(); send(inp.value); inp.value = ''; } }, inp, h('button', { class: 'btn blue small' }, 'Send')));
+  list.scrollTop = list.scrollHeight;
+}
+function toggleChat() {
+  R.chatOpen = !R.chatOpen;
+  document.body.classList.toggle('chat-open', R.chatOpen);
+  if (R.chatOpen) R.seenChat = Math.max(R.seenChat, ...Object.values(R.chat).map((m) => m.ts || 0));
+  renderTop();
 }
 
-// ───────────────────────────── invite ─────────────────────────────
-
-async function invite() {
-  const url = `${location.origin}${location.pathname}#/r/${S.code}`;
-  const text = `Join my ${APP_NAME} room. Code: ${S.code}`;
-  if (navigator.share) {
-    try { await navigator.share({ title: APP_NAME, text, url }); return; } catch (e) { if (e && e.name === 'AbortError') return; }
-  }
-  try { await navigator.clipboard.writeText(`${text}\n${url}`); toast('Invite copied. Paste it in your group chat.'); }
-  catch { sheet('Invite friends', [h('p.sheet-text', null, text), h('input.text', { value: url, readonly: true, onfocus: (e) => e.target.select() })]); }
+// ───────────── room render ─────────────
+function renderRoom() {
+  if (!R.code || !$('.room-main')) return;
+  renderTop();
+  if (gameValid()) renderGame();
+  else { destroyView(); renderLobby(); }
 }
 
-// ───────────────────────────── game actions ─────────────────────────────
+function destroyView() {
+  try { R.view?.destroy?.(); } catch (e) { console.error(e); }
+  R.view = null; R.viewKey = ''; R.mod = null; R.gameOver = false;
+  document.body.classList.remove('in-game');
+}
 
-async function act(action, { quiet = false } = {}) {
-  if (!S.game || !S.code) return false;
-  const G = GAMES[S.game.gameId];
-  const startedAt = S.game.startedAt;
-  let err = null;
-  let finished = false;
+// Lobby
+function lobbyState() {
+  const id = CATALOG[R.lobby?.game] ? R.lobby.game : 'chess';
+  return { id, opts: { ...defaultOpts(id), ...(R.lobby?.opts?.[id] || {}) } };
+}
+
+function renderLobby() {
+  const main = $('.room-main');
+  const host = isHost();
+  const ms = memberList();
+  const { id, opts } = lobbyState();
+  const meta = CATALOG[id];
+  const players = ms.filter((m) => online(m) && m.playing !== false);
+  const okCount = players.length >= meta.min && players.length <= meta.max;
+  const setLobby = (patch) => net.update(`rooms/${R.code}/lobby`, patch);
+  const moveSeat = async (uid, d) => {
+    const list = ms.map((m) => m.uid);
+    const i = list.indexOf(uid), j = i + d;
+    if (j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    const upd = {};
+    list.forEach((u, k) => { upd[`${u}/seat`] = k; });
+    await net.update(`rooms/${R.code}/members`, upd);
+  };
+  const me = R.members[net.uid];
+  const hostU = hostUid();
+  const plist = h('div', { class: 'players' }, ms.map((m, i) => h('div', { class: 'pl' + (online(m) ? '' : ' off') + (m.playing === false ? ' watching' : ''), 'data-uid': m.uid },
+    h('span', { class: 'pl-seat' }, m.playing === false || !online(m) ? '·' : players.indexOf(m) + 1),
+    avatarEl(m.av, { size: 38 }),
+    h('div', { class: 'pl-name' }, h('b', null, m.name || 'Player', m.uid === net.uid ? ' (you)' : ''),
+      h('small', null, m.uid === hostU ? '👑 host · ' : '', !online(m) ? 'offline' : m.playing === false ? 'watching' : 'playing')),
+    host ? h('div', { class: 'pl-move' },
+      h('button', { class: 'icon-btn tiny', disabled: i === 0, onclick: () => moveSeat(m.uid, -1) }, '▲'),
+      h('button', { class: 'icon-btn tiny', disabled: i === ms.length - 1, onclick: () => moveSeat(m.uid, 1) }, '▼'),
+      !online(m) && m.uid !== net.uid ? h('button', { class: 'icon-btn tiny', title: 'Remove', onclick: () => net.remove(`rooms/${R.code}/members/${m.uid}`) }, '✕') : null) : null)));
+
+  const optEls = (meta.options || []).map((o) => {
+    const val = opts[o.key];
+    const set = (v) => setLobby({ [`opts/${id}/${o.key}`]: v });
+    if (o.type === 'toggle') {
+      return h('label', { class: 'opt toggle' }, h('input', { type: 'checkbox', checked: !!val, disabled: !host, onchange: (e) => set(e.target.checked) }), h('span', null, o.label));
+    }
+    return h('label', { class: 'opt' }, h('span', null, o.label),
+      h('select', { disabled: !host, onchange: (e) => set(e.target.value) }, o.choices.map(([v, l]) => h('option', { value: v, selected: String(val) === String(v) }, l))));
+  });
+
+  main.replaceChildren(h('div', { class: 'lobby' },
+    h('section', { class: 'card lobby-players' },
+      h('div', { class: 'card-head' }, h('h3', null, `Players (${players.length})`),
+        h('button', { class: 'btn small blue', onclick: invite }, '＋ Invite')),
+      plist,
+      me ? h('label', { class: 'opt toggle' }, h('input', { type: 'checkbox', checked: me.playing !== false, onchange: (e) => net.update(`rooms/${R.code}/members/${net.uid}`, { playing: e.target.checked }) }), h('span', null, 'I’m playing the next game')) : null,
+      host ? h('p', { class: 'muted small' }, 'Use ▲▼ to set the seating order. Partners in Court Piece sit 1 & 3 and 2 & 4.') : null),
+    h('section', { class: 'card lobby-games' },
+      h('div', { class: 'card-head' }, h('h3', null, host ? 'Pick a game' : 'Game'), host ? null : h('small', { class: 'muted' }, 'The host picks')),
+      ...GROUPS.map((g) => h('div', { class: 'shelf small' }, h('h4', null, g.title),
+        h('div', { class: 'tiles' }, g.ids.map((gid) => tile(gid, { on: gid === id, click: host ? () => setLobby({ game: gid }) : null })))))),
+    h('section', { class: 'card lobby-start' },
+      h('div', { class: 'sel-game' }, tile(id), h('div', null, h('h3', null, meta.name), h('p', { class: 'muted' }, meta.blurb),
+        h('button', { class: 'link', onclick: () => rulesSheet(id) }, 'How to play →'))),
+      optEls.length ? h('div', { class: 'opts' }, optEls) : null,
+      h('div', { class: 'start-row' },
+        host ? h('button', { class: 'btn big green', disabled: !okCount, onclick: () => startGame(id, opts, players.map((p) => p.uid)) },
+          okCount ? `Start ${meta.name}` : (players.length < meta.min ? `Need ${meta.min - players.length} more` : `Max ${meta.max} players`))
+          : h('p', { class: 'muted' }, `Waiting for ${nameOf(hostU)} to start…`)),
+      h('div', { class: 'call-row' },
+        h('span', null, R.call ? '📞 Call link added' : '📞 No call link yet'),
+        h('button', { class: 'btn small ghost', onclick: callSheet }, R.call ? 'Change' : 'Add link')))));
+}
+
+async function startGame(id, opts, players) {
   try {
-    const res = await S.net.tx(`rooms/${S.code}/game`, (g) => {
-      if (g === null) return null;
+    const mod = await loadGame(id);
+    const state = mod.setup(players, opts, { rng: Math.random, now: net.now() });
+    await net.set(`rooms/${R.code}/game`, { id, opts, players, s: JSON.stringify(state), seq: 1, n: (R.game?.n || R.info?.games || 0) + 1, started: net.ts() });
+    net.update(`rooms/${R.code}/info`, { games: (R.info?.games || 0) + 1 }).catch(() => {});
+  } catch (e) { console.error(e); toast(friendlyError(e), 'err'); }
+}
+
+// Game
+async function renderGame() {
+  const g = R.game;
+  const key = `${g.id}:${g.n}`;
+  const main = $('.room-main');
+  document.body.classList.add('in-game');
+  if (R.viewKey !== key) {
+    destroyView();
+    document.body.classList.add('in-game');
+    R.viewKey = key;
+    const mod = await loadGame(g.id).catch((e) => { toast('Could not load game: ' + e.message, 'err'); return null; });
+    if (R.viewKey !== key || !mod) return;
+    R.mod = mod;
+    clear(main);
+    R.view = mod.view();
+    R.myTurn = false;
+  }
+  if (!R.view) return;
+  let state;
+  if (R.stateCache.s === g.s) state = R.stateCache.state;
+  else { try { state = JSON.parse(g.s); } catch { return; } R.stateCache = { s: g.s, state }; }
+  const ctx = gameCtx();
+  try { R.view.render(main, state, ctx); } catch (e) { console.error(e); toast('Display error: ' + e.message, 'err'); }
+  afterRender(state, ctx);
+}
+
+function gameCtx() {
+  const g = R.game;
+  const players = g.players.map((uid) => ({ uid, name: nameOf(uid), av: R.members[uid]?.av, online: online(R.members[uid]) }));
+  return {
+    me: net.uid, players, order: g.players, opts: g.opts || {}, n: g.n, playing: g.players.includes(net.uid), host: isHost(),
+    prefs, move: doMove, now: () => net.now(), name: nameOf, av: (u) => R.members[u]?.av, toast, sfx,
+  };
+}
+
+async function doMove(action, { quiet = false } = {}) {
+  const n = R.game?.n;
+  let err = null;
+  try {
+    const res = await net.tx(`rooms/${R.code}/game`, (g) => {
       err = null;
-      finished = false;
-      if (g.gameId !== G.meta.id || g.startedAt !== startedAt) { err = Object.assign(new Error('That game has already ended.'), { userFacing: true }); return undefined; }
+      if (!g || g.n !== n || typeof g.s !== 'string') { err = 'The game changed.'; return; }
+      const mod = R.mod;
+      if (!mod) { err = 'Still loading.'; return; }
       try {
-        const st = JSON.parse(g.json);
-        const was = !!G.result(st);
-        const next = G.move(st, S.net.uid, action, { rng: randInt, now: S.net.now() });
-        finished = !was && !!G.result(next);
-        return { ...g, json: JSON.stringify(next), v: (g.v || 0) + 1 };
-      } catch (e) { err = e; return undefined; }
+        const st = JSON.parse(g.s);
+        const ctx = { rng: Math.random, now: net.now() };
+        const ns = action.type === '__remove' ? mod.removePlayer(st, action.uid, ctx) : mod.move(st, net.uid, action, ctx);
+        return { ...g, s: JSON.stringify(ns), seq: (g.seq || 0) + 1 };
+      } catch (e) { err = e.message || String(e); return; }
     });
-    if (err) {
-      if (!quiet) toast(err.userFacing ? err.message : `Something went wrong: ${err.message}`);
-      if (!err.userFacing) console.error(err);
+    if (!res.committed) {
+      if (!quiet && err) { toast(err, 'err'); sfx.play('error'); }
       return false;
     }
-    if (res.committed && finished && res.val) await recordResult(G, JSON.parse(res.val.json));
-    return res.committed;
+    return true;
   } catch (e) {
-    if (!quiet) toast(explainNetError(e), 5000);
+    if (!quiet) toast(friendlyError(e), 'err');
     return false;
   }
 }
 
-async function recordResult(G, st) {
-  const r = G.result(st);
-  if (!r) return;
-  const names = namesMap();
-  for (const uid of r.winners || []) {
-    await S.net.tx(`rooms/${S.code}/scores/${uid}`, (c) => (c || 0) + 1).catch(() => {});
+function afterRender(state, ctx) {
+  const mod = R.mod;
+  if (!mod) return;
+  const res = mod.result(state);
+  R.gameOver = !!res;
+  const mine = !res && ctx.playing && (mod.toAct(state) || []).includes(net.uid);
+  if (mine && !R.myTurn) {
+    sfx.play('turn');
+    navigator.vibrate?.(40);
   }
-  const text = r.winners && r.winners.length
-    ? `${r.winners.map((u) => names[u] || 'Someone').join(' & ')} won ${G.meta.name}`
-    : `${G.meta.name} ended in a draw`;
-  S.net.push(`rooms/${S.code}/chat`, { uid: S.net.uid, name: '🏆', text, ts: S.net.now(), sys: true }).catch(() => {});
-}
-
-async function startGame() {
-  const G = GAMES[S.meta.gameId];
-  if (!G) return;
-  const seated = playersArr().filter((p) => p.online !== false && !p.sitOut);
-  if (seated.length < G.meta.minPlayers) { toast(`${G.meta.name} needs at least ${G.meta.minPlayers} players.`); return; }
-  const players = seated.slice(0, G.meta.maxPlayers).map((p) => ({ uid: p.uid, name: p.name }));
-  let state;
-  try { state = G.setup(players, gameOptions(G), { rng: randInt, now: S.net.now() }); }
-  catch (e) { toast(e.message); return; }
-  await S.net.set(`rooms/${S.code}/game`, {
-    gameId: G.meta.id, json: JSON.stringify(state), v: 1, startedAt: S.net.now(),
-    seats: players.map((p) => p.uid), names: Object.fromEntries(players.map((p) => [p.uid, p.name])),
-  });
-  sysChat(`started ${G.meta.name}`);
-}
-
-async function endGame() {
-  if (!(await confirmBox('End this game?', 'Everyone goes back to the lobby.', 'End game'))) return;
-  closeSheet();
-  await S.net.remove(`rooms/${S.code}/game`);
-}
-
-async function removeFromGame() {
-  const G = currentGame();
-  if (!G || !S.gameState) return;
-  const names = namesMap();
-  const online = onlineMap();
-  const seats = S.game.seats || [];
-  sheet('Remove a player', [
-    h('p.sheet-text', null, 'Use this when someone dropped out. Their cards or pieces leave the game and play continues without them.'),
-    h('div.choices', null, seats.filter((u) => u !== S.net.uid).map((u) => h('button.choice', {
-      onclick: async () => {
-        closeSheet();
-        if (!(await confirmBox(`Remove ${names[u] || 'this player'}?`, 'This can’t be undone for this game.', 'Remove'))) return;
-        await S.net.tx(`rooms/${S.code}/game`, (g) => {
-          if (g === null) return null;
-          const st = JSON.parse(g.json);
-          const next = G.removePlayer ? G.removePlayer(st, u, { rng: randInt, now: S.net.now() }) : st;
-          return { ...g, json: JSON.stringify(next), v: (g.v || 0) + 1 };
-        });
-      },
-    }, h('span', null, names[u] || 'Player'), h('small', null, online[u] ? 'online' : 'offline')))),
-  ]);
-}
-
-// ───────────────────────────── room rendering ─────────────────────────────
-
-function buildShell() {
-  const chatList = h('ol.chat-list', { 'aria-live': 'polite' });
-  const chatInput = h('input.text', { placeholder: 'Message', maxlength: '500', 'aria-label': 'Chat message', enterkeyhint: 'send' });
-  const chatForm = h('form.chat-form', {
-    onsubmit: (e) => { e.preventDefault(); sendChat(chatInput.value); chatInput.value = ''; },
-  }, chatInput, h('button.btn.small', { type: 'submit' }, 'Send'));
-  const quick = h('div.chat-quick', null, ['👍', '😂', '😮', '😡', '🎉', 'GG'].map((e) =>
-    h('button', { type: 'button', onclick: () => sendChat(e), 'aria-label': `Send ${e}` }, e)));
-  const chat = h('aside.chat', { 'aria-label': 'Chat' },
-    h('div.chat-head', null, h('h2', null, 'Chat'), h('button.icon-btn.chat-close', { 'aria-label': 'Close chat', onclick: () => setChatOpen(false) }, '✕')),
-    chatList, quick, chatForm);
-  const bar = h('header.bar');
-  const main = h('main.room-main');
-  const conn = h('div.conn', { hidden: true }, 'Reconnecting…');
-  const root = h('div.room', null, bar, conn, main, chat, h('div.scrim', { onclick: () => setChatOpen(false) }));
-  S.shell = { root, bar, main, chat, chatList, chatInput };
-  $app.replaceChildren(root);
-  conn.hidden = S.net.connected !== false;
-  renderChat();
-}
-
-function renderRoom() {
-  if (!S.code || !S.meta) return;
-  if (!S.shell || !S.shell.root.isConnected) buildShell();
-  renderBar();
-  if (S.game && S.gameState && GAMES[S.game.gameId]) renderGameScreen();
-  else renderLobby();
-}
-
-function renderBar() {
-  if (!S.shell) return;
-  const G = currentGame();
-  const inGame = !!(G && S.gameState);
-  const callSet = !!S.meta?.callUrl;
-  S.shell.bar.replaceChildren(
-    h('button.icon-btn', { 'aria-label': 'Menu', onclick: openMenu }, h('span.burger', null, h('i'), h('i'), h('i'))),
-    h('div.bar-title', null,
-      h('b', null, inGame ? G.meta.name : 'Lobby'),
-      h('small', null, `Room ${S.code}`)),
-    h('button', { class: 'bar-btn' + (callSet ? ' live' : ''), onclick: joinCall, 'aria-label': callSet ? 'Join call' : 'Call link' }, callSet ? 'Call' : '+ Call'),
-    h('button.bar-btn.chat-btn', { onclick: () => setChatOpen(!S.chatOpen), 'aria-label': `Chat${S.unread ? `, ${S.unread} unread` : ''}` },
-      'Chat', S.unread ? h('span.badge', null, S.unread > 9 ? '9+' : S.unread) : null));
-}
-
-function codeCoins(code) {
-  return h('div.code-coins', { 'aria-label': `Room code ${code.split('').join(' ')}` }, code.split('').map((c) => h('span', { 'aria-hidden': 'true' }, c)));
-}
-
-const baseline = () => h('div.baseline', { 'aria-hidden': 'true' });
-
-function renderLobby() {
-  if (S.mounted) { const prev = S.mountedGame && GAMES[S.mountedGame]; prev?.reset?.(); S.mounted = null; }
-  document.title = APP_NAME;
-  S.wasMyTurn = false;
-  const ps = playersArr();
-  const hostUid = effectiveHost();
-  const host = amHost();
-  const G = GAMES[S.meta.gameId] || GAME_LIST[0];
-  const opts = gameOptions(G);
-  const seated = ps.filter((p) => p.online !== false && !p.sitOut);
-  const me = S.players[S.net.uid] || {};
-  const tooFew = seated.length < G.meta.minPlayers;
-  const tooMany = seated.length > G.meta.maxPlayers;
-
-  const playerRow = (p) => h('li', { class: 'prow' + (p.online === false ? ' off' : '') },
-    h('span', { class: 'dot' + (p.online === false ? '' : ' on'), 'aria-label': p.online === false ? 'offline' : 'online' }),
-    h('span.pname', null, p.name, p.uid === S.net.uid ? h('small', null, ' (you)') : null),
-    p.uid === hostUid ? h('span.tag.host', null, 'host') : null,
-    p.sitOut ? h('span.tag', null, 'watching') : null,
-    S.scores[p.uid] ? h('span.tag.wins', null, `${S.scores[p.uid]} win${S.scores[p.uid] > 1 ? 's' : ''}`) : null,
-    host && p.uid !== S.net.uid && p.online === false
-      ? h('button.linkish', { onclick: () => S.net.remove(`rooms/${S.code}/players/${p.uid}`) }, 'Remove') : null);
-
-  const tiles = h('div.tiles', { role: host ? 'radiogroup' : null, 'aria-label': 'Games' }, GAME_LIST.map((g) => {
-    const on = g.meta.id === G.meta.id;
-    return h('button', {
-      class: 'tile' + (on ? ' on' : ''), role: host ? 'radio' : null, 'aria-checked': host ? String(on) : null,
-      disabled: !host && !on, 'aria-disabled': host ? null : 'true',
-      onclick: host && !on ? () => S.net.update(`rooms/${S.code}/meta`, { gameId: g.meta.id, options: defaultOptions(g) }) : null,
-    },
-    h('b', null, g.meta.name),
-    h('small', null, g.meta.minPlayers === g.meta.maxPlayers ? `${g.meta.minPlayers} players` : `${g.meta.minPlayers}–${g.meta.maxPlayers} players`));
-  }));
-
-  const optEls = (G.meta.options || []).filter((o) => !o.when || o.when(opts)).map((o) => {
-    if (o.type === 'toggle') {
-      return h('label.opt', null,
-        h('input', { type: 'checkbox', checked: !!opts[o.key], disabled: !host,
-          onchange: (e) => S.net.set(`rooms/${S.code}/meta/options/${o.key}`, e.target.checked) }),
-        h('span', null, o.label));
-    }
-    return h('label.opt', null, h('span', null, o.label),
-      h('select', { disabled: !host, onchange: (e) => S.net.set(`rooms/${S.code}/meta/options/${o.key}`, e.target.value) },
-        o.choices.map(([v, label]) => h('option', { value: v, selected: String(opts[o.key]) === v }, label))));
-  });
-
-  const callSet = !!S.meta.callUrl;
-  S.shell.main.replaceChildren(h('div.lobby', null,
-    h('section.lobby-top', null,
-      h('p.kicker', null, 'Room code'),
-      codeCoins(S.code),
-      h('div.row.center', null, h('button.btn.ghost', { onclick: invite }, 'Invite friends'))),
-    baseline(),
-    h('section', null,
-      h('h2', null, 'Voice & video'),
-      callSet ? h('p.call-url', null, prettyUrl(S.meta.callUrl))
-        : h('p.note', null, host ? 'Add a meeting link so everyone can talk while you play.' : 'No call link yet. The host can add one.'),
-      h('div.row.wrap', null,
-        callSet ? h('button.btn', { onclick: joinCall }, 'Join call') : null,
-        host ? h('button.btn.ghost', { onclick: editCall }, callSet ? 'Change link' : 'Add call link') : null)),
-    baseline(),
-    h('section', null,
-      h('h2', null, `Players (${ps.length})`),
-      h('ul.plist', null, ps.map(playerRow)),
-      h('label.opt.me', null,
-        h('input', { type: 'checkbox', checked: !me.sitOut, onchange: (e) => S.net.set(`rooms/${S.code}/players/${S.net.uid}/sitOut`, !e.target.checked) }),
-        h('span', null, 'I’m playing the next game'))),
-    baseline(),
-    h('section', null,
-      h('h2', null, 'Game'),
-      tiles,
-      h('p.blurb', null, G.meta.blurb),
-      optEls.length ? h('div.opts', null, optEls) : null,
-      h('div.start', null,
-        host
-          ? h('button.btn.big', { disabled: tooFew, onclick: startGame }, `Start ${G.meta.name}`)
-          : h('p.note', null, `Waiting for ${namesMap()[hostUid] || 'the host'} to start.`),
-        tooFew ? h('p.fine', null, `${G.meta.name} needs ${G.meta.minPlayers}+ players; ${seated.length} ready.`) : null,
-        tooMany ? h('p.fine', null, `Only the first ${G.meta.maxPlayers} play; others watch.`) : null,
-        h('button.linkish', { onclick: () => showRules(G) }, `How to play ${G.meta.name}`)))));
-}
-
-function renderGameScreen() {
-  const G = GAMES[S.game.gameId];
-  const st = S.gameState;
-  const main = S.shell.main;
-  if (S.mounted !== S.game.startedAt || !main.querySelector('.game-root')) {
-    G.reset?.();
-    S.mounted = S.game.startedAt;
-    S.mountedGame = G.meta.id;
-    S.hiddenResult = null;
-    main.replaceChildren(h('div.game-root'), h('div.result-slot'));
+  R.myTurn = mine;
+  document.title = (mine ? '🔔 Your turn · ' : '') + CATALOG[R.game.id].name + ' · Game Night';
+  const key = R.viewKey;
+  if (res && R.celebrated !== key) {
+    R.celebrated = key;
+    setTimeout(() => { if (R.viewKey === key) showVictory(res, ctx); }, res.delay ?? 1400);
   }
-  const names = namesMap();
-  const vm = {
-    state: st,
-    gameKey: S.game.startedAt,
-    me: S.net.uid,
-    names,
-    online: onlineMap(),
-    act: (a, o) => act(a, o),
-    now: () => S.net.now(),
-    fmt: (t) => nameify(t, names),
-    host: amHost(),
-  };
-  try { G.render(main.querySelector('.game-root'), vm); }
-  catch (e) { console.error(e); main.querySelector('.game-root').replaceChildren(h('p.notice.err', null, `This game hit a problem: ${e.message}`)); }
-
-  // whose turn?
-  const mine = G.toAct(st).includes(S.net.uid);
-  if (mine && !S.wasMyTurn) { if (S.sound) chime(); buzz(); }
-  S.wasMyTurn = mine;
-  document.title = mine ? `● Your turn — ${APP_NAME}` : APP_NAME;
-
-  // result card
-  const slot = main.querySelector('.result-slot');
-  const r = G.result(st);
-  if (r && S.hiddenResult !== S.game.startedAt) {
-    const host = amHost();
-    const won = (r.winners || []).includes(S.net.uid);
-    slot.replaceChildren(h('div', { class: 'result' + (won ? ' won' : '') },
-      h('h2', null, r.winners && r.winners.length ? `${r.winners.map((u) => (u === S.net.uid ? 'You' : names[u] || 'Someone')).join(' & ')} ${r.winners.length === 1 && r.winners[0] !== S.net.uid ? 'wins' : 'win'}!` : 'Draw'),
-      h('p', null, G.describe ? G.describe(st, names) : ''),
-      h('div.row.wrap', null,
-        host ? h('button.btn', { onclick: startGame }, 'Play again') : null,
-        host ? h('button.btn.ghost', { onclick: () => S.net.remove(`rooms/${S.code}/game`) }, 'Back to lobby') : h('p.fine', null, 'The host can start another game.'),
-        h('button.btn.ghost', { onclick: () => { S.hiddenResult = S.game.startedAt; slot.replaceChildren(); } }, 'See the table'))));
-  } else if (!r) slot.replaceChildren();
+  gameOverBar(res);
 }
 
-// ───────────────────────────── menu & rules ─────────────────────────────
-
-function openMenu() {
-  const G = currentGame();
-  const inGame = !!(G && S.gameState);
-  const RG = G || GAMES[S.meta?.gameId];
-  const item = (label, fn, cls = '') => h('button', { class: 'menu-item ' + cls, onclick: () => { closeSheet(); fn(); } }, label);
-  sheet('Menu', [
-    RG ? item(`How to play ${RG.meta.name}`, () => showRules(RG)) : null,
-    item('Invite friends', invite),
-    item(S.meta?.callUrl ? 'Join the call' : 'Call link', joinCall),
-    item(S.sound ? 'Turn sounds off' : 'Turn sounds on', () => {
-      S.sound = !S.sound; localStorage.setItem('gn_sound', S.sound ? 'on' : 'off'); toast(S.sound ? 'Sounds on' : 'Sounds off');
-    }),
-    inGame && amHost() ? item('Remove a player from this game', removeFromGame) : null,
-    inGame && amHost() ? item('End game and go to the lobby', endGame) : null,
-    item('Leave room', leaveRoom, 'danger'),
-  ]);
+function gameOverBar(res) {
+  const main = $('.room-main');
+  let bar = $('.over-bar', main);
+  if (!res) { bar?.remove(); return; }
+  if (!bar) { bar = h('div', { class: 'over-bar' }); main.appendChild(bar); }
+  const host = isHost();
+  bar.replaceChildren(h('b', null, '🏁 ', res.title || winnersText(res)),
+    host ? h('div', { class: 'row gap' },
+      h('button', { class: 'btn small green', onclick: playAgain }, '↻ Play again'),
+      h('button', { class: 'btn small ghost', onclick: () => net.set(`rooms/${R.code}/game`, null) }, 'Lobby'))
+      : h('small', { class: 'muted' }, 'Waiting for the host'));
 }
 
-function showRules(G) {
-  sheet(`How to play ${G.meta.name}`, h('ul.rules', null, (G.meta.rules || []).map((r) => h('li', null, r))));
+function winnersText(res) {
+  const w = res.winners || [];
+  if (!w.length) return 'It’s a draw';
+  if (w.includes(net.uid)) return w.length > 1 ? 'You win (team)!' : 'You win!';
+  return `${w.map(nameOf).join(' & ')} win${w.length > 1 ? '' : 's'}`;
 }
 
-// keep the wide layout's chat badge in sync on resize
-addEventListener('resize', () => { if (isWide() && S.unread) { S.unread = 0; renderBar(); } });
+async function playAgain() {
+  const g = R.game;
+  const ms = memberList().filter((m) => online(m) && m.playing !== false).map((m) => m.uid);
+  const meta = CATALOG[g.id];
+  const players = ms.length >= meta.min && ms.length <= meta.max ? ms : g.players;
+  startGame(g.id, g.opts, players);
+}
+
+function showVictory(res, ctx) {
+  const w = res.winners || [];
+  const mine = w.includes(net.uid);
+  const host = isHost();
+  celebrate({
+    mine, emoji: res.emoji || (w.length ? '🏆' : '🤝'),
+    title: res.title || winnersText(res),
+    sub: res.sub,
+    winners: w.map((u) => ({ name: nameOf(u), av: R.members[u]?.av })),
+    rows: res.scores ? Object.entries(res.scores).sort((a, b) => (res.low ? a[1] - b[1] : b[1] - a[1]))
+      .map(([u, v]) => [nameOf(u) + (u === net.uid ? ' (you)' : ''), String(v), w.includes(u)]) : res.rows || [],
+    actions: host ? [{ label: '↻ Play again', kind: 'green', onClick: playAgain }, { label: 'Lobby', kind: 'ghost', onClick: () => net.set(`rooms/${R.code}/game`, null) }]
+      : [{ label: 'Nice!', kind: 'blue' }],
+  });
+}
+
+// Service worker for install + offline shell
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
 
 boot();

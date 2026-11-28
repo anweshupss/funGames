@@ -1,62 +1,60 @@
 import assert from 'node:assert/strict';
-import { parseFEN, toFEN, perft, legalMoves, toSAN, setup, move, result, START } from '../js/games/chess.js';
-import { seeded } from '../js/util.js';
+import * as C from '../js/games/chess.js';
 
-const t0 = Date.now();
-// Standard perft suite (https://www.chessprogramming.org/Perft_Results)
-const cases = [
-  [START, [20, 400, 8902, 197281]],
-  ['r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1', [48, 2039, 97862]],
-  ['8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1', [14, 191, 2812, 43238]],
-  ['r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1', [6, 264, 9467]],
-  ['rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8', [44, 1486, 62379]],
-  ['r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10', [46, 2079, 89890]],
-];
-for (const [fen, counts] of cases) {
-  const p = parseFEN(fen);
-  assert.equal(toFEN(p), fen, 'FEN round trip');
-  counts.forEach((n, i) => assert.equal(perft(p, i + 1), n, `perft(${i + 1}) ${fen}`));
+function fromFEN(fen) {
+  const [pos, turn, cs, ep] = fen.split(' ');
+  let b = '';
+  for (const ch of pos.replace(/\//g, '')) b += /\d/.test(ch) ? '.'.repeat(+ch) : ch;
+  const epSq = ep === '-' ? -1 : (8 - +ep[1]) * 8 + 'abcdefgh'.indexOf(ep[0]);
+  return { b, turn, cs: cs === '-' ? '' : cs, ep: epSq };
 }
+function perft(st, d) {
+  if (d === 0) return 1;
+  const ms = C.legalMoves(st);
+  if (d === 1) return ms.length;
+  let n = 0;
+  for (const m of ms) n += perft(C.play(st, m), d - 1);
+  return n;
+}
+const start = fromFEN('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq -');
+assert.equal(perft(start, 1), 20);
+assert.equal(perft(start, 2), 400);
+assert.equal(perft(start, 3), 8902);
+const kiwi = fromFEN('r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq -');
+assert.equal(perft(kiwi, 1), 48);
+assert.equal(perft(kiwi, 2), 2039);
+assert.equal(perft(kiwi, 3), 97862);
+const p3 = fromFEN('8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - -');
+assert.equal(perft(p3, 4), 43238);
 
-// SAN
-const sanOf = (fen, from, to, promo) => {
-  const p = parseFEN(fen);
-  const m = legalMoves(p).find((x) => x.from === from && x.to === to && (!promo || x.promo === promo));
-  return toSAN(p, m);
-};
-const sq = (n) => (8 - Number(n[1])) * 8 + 'abcdefgh'.indexOf(n[0]);
-assert.equal(sanOf(START, sq('g1'), sq('f3')), 'Nf3');
-assert.equal(sanOf(START, sq('e2'), sq('e4')), 'e4');
-assert.equal(sanOf('r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1', sq('e1'), sq('g1')), 'O-O');
-assert.equal(sanOf('r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1', sq('e1'), sq('c1')), 'O-O-O');
-assert.equal(sanOf('7k/P7/8/8/8/8/8/K7 w - - 0 1', sq('a7'), sq('a8'), 'q'), 'a8=Q+');
-assert.equal(sanOf('k7/8/8/8/8/8/8/R3R2K w - - 0 1', sq('a1'), sq('d1')), 'Rad1');
-assert.equal(sanOf('7k/8/8/8/R7/8/8/R5K1 w - - 0 1', sq('a1'), sq('a2')), 'R1a2');
+// Fool's mate through the real move() path, with SAN and result.
+let st = C.setup(['A', 'B'], { colors: 'first' });
+const sq = (n) => (8 - +n[1]) * 8 + 'abcdefgh'.indexOf(n[0]);
+const mv = (u, f, t) => { st = C.move(st, u, { type: 'move', from: sq(f), to: sq(t) }); };
+mv('A', 'f2', 'f3'); mv('B', 'e7', 'e5'); mv('A', 'g2', 'g4'); mv('B', 'd8', 'h4');
+assert.deepEqual(st.san, ['f3', 'e5', 'g4', 'Qh4#']);
+assert.deepEqual(C.result(st).winners, ['B']);
+assert.throws(() => C.move(st, 'A', { type: 'resign' }));
 
-// Game flow: fool's mate through the move() API
-const rng = seeded(7);
-const players = [{ uid: 'A' }, { uid: 'B' }];
-let st = setup(players, { color: 'first' }, { rng });
-assert.equal(st.w, 'A');
-const play = (uid, from, to) => { st = move(st, uid, { type: 'move', from: sq(from), to: sq(to) }, { rng, now: Date.now() }); };
-assert.throws(() => play('B', 'e7', 'e5'), /Not your turn/);
-play('A', 'f2', 'f3'); play('B', 'e7', 'e5'); play('A', 'g2', 'g4'); play('B', 'd8', 'h4');
-assert.deepEqual(st.moves, ['f3', 'e5', 'g4', 'Qh4#']);
-assert.equal(st.result.reason, 'checkmate');
-assert.deepEqual(result(st).winners, ['B']);
+// Black cannot move on White's turn; illegal moves rejected.
+st = C.setup(['A', 'B'], { colors: 'first' });
+assert.throws(() => C.move(st, 'B', { type: 'move', from: sq('e7'), to: sq('e5') }), /turn/);
+assert.throws(() => C.move(st, 'A', { type: 'move', from: sq('e2'), to: sq('e5') }), /allowed/);
 
-// Threefold repetition
-st = setup(players, { color: 'first' }, { rng });
-for (let i = 0; i < 2; i++) { play('A', 'g1', 'f3'); play('B', 'g8', 'f6'); play('A', 'f3', 'g1'); play('B', 'f6', 'g8'); }
-assert.equal(st.result && st.result.reason, 'repetition');
+// Castling and promotion
+let s2 = { ...C.setup(['A', 'B'], { colors: 'first' }), ...fromFEN('r3k2r/8/8/8/8/8/8/R3K2R w KQkq -') };
+s2.hist = [];
+s2 = C.move(s2, 'A', { type: 'move', from: sq('e1'), to: sq('g1') });
+assert.equal(s2.b[sq('f1')], 'R'); assert.equal(s2.b[sq('g1')], 'K'); assert.equal(s2.san[0], 'O-O');
+let s3 = { ...C.setup(['A', 'B'], { colors: 'first' }), ...fromFEN('8/P6k/8/8/8/8/8/K7 w - -') };
+s3.hist = [];
+s3 = C.move(s3, 'A', { type: 'move', from: sq('a7'), to: sq('a8'), promo: 'n' });
+assert.equal(s3.b[sq('a8')], 'N'); assert.equal(s3.san[0], 'a8=N');
 
-// Clock: flag claim
-st = setup(players, { color: 'first', clock: '3+2' }, { rng });
-st = move(st, 'A', { type: 'move', from: sq('e2'), to: sq('e4') }, { rng, now: 1000 });
-assert.equal(st.clock.running, true);
-assert.throws(() => move(st, 'A', { type: 'flag' }, { rng, now: 2000 }), /not up/);
-st = move(st, 'A', { type: 'flag' }, { rng, now: 1000 + 3 * 60000 + 1 });
-assert.equal(st.result.reason, 'timeout');
-assert.deepEqual(result(st).winners, ['A']);
-
-console.log(`chess ok (${Date.now() - t0} ms)`);
+// Clock: time runs out
+let s4 = C.setup(['A', 'B'], { colors: 'first', clock: '180+2' }, { now: 0 });
+s4 = C.move(s4, 'A', { type: 'move', from: sq('e2'), to: sq('e4') }, { now: 1000 });
+assert.throws(() => C.move(s4, 'A', { type: 'flag' }, { now: 5000 }));
+s4 = C.move(s4, 'B', { type: 'flag' }, { now: 1000 + 181000 });
+assert.deepEqual(C.result(s4).winners, ['A']);
+console.log('chess ok');

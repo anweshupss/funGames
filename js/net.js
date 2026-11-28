@@ -1,225 +1,175 @@
-// Networking layer. Two interchangeable back ends with the same API:
-//   FirebaseNet – Firebase Realtime Database (online play across the world)
-//   LocalNet    – localStorage + BroadcastChannel (demo mode, tabs on one device)
-//
-// API (paths are like "rooms/ABCDE/players"):
-//   net.uid, net.connected
-//   get(path) → Promise<value|null>
-//   set(path, value) / update(path, obj) / remove(path) → Promise
-//   push(path, value) → Promise<key>
-//   on(path, cb, {limitToLast}) → unsubscribe()
-//   tx(path, fn) → Promise<{committed, val}>   (fn may return undefined to abort)
-//   presence(pathToOnlineFlag) → stop()
-//   now() → server-corrected time in ms
-//   onConnection(cb)
-
+// Back ends with one API: Firebase Realtime Database (online play) and a
+// localStorage demo (several tabs on one device). Paths and the chat message
+// shape match database.rules.json: everything lives under rooms/<code>.
 import { FIREBASE_CONFIG, FIREBASE_SDK_VERSION } from './config.js';
 
-export function hasFirebaseConfig() {
+const params = new URLSearchParams(location.search);
+
+export function configured() {
   const c = FIREBASE_CONFIG || {};
-  return !!(c.apiKey && !/^PASTE/i.test(c.apiKey) && c.databaseURL && c.projectId);
+  return !!(c.apiKey && c.projectId && c.databaseURL && !/YOUR_/.test(c.apiKey));
 }
 
-export async function createNet(mode) {
-  return mode === 'online' ? FirebaseNet.create() : LocalNet.create();
+export async function createNet() {
+  if (configured() && !params.has('demo')) return FirebaseNet.create();
+  return new DemoNet();
 }
 
-/** Turn Firebase error codes into instructions a person can act on. */
-export function explainNetError(e) {
-  const msg = String((e && (e.code || e.message)) || e);
-  if (/operation-not-allowed|admin-restricted-operation/.test(msg))
-    return 'Anonymous sign-in is switched off. In the Firebase console open Authentication → Sign-in method and enable Anonymous.';
-  if (/api-key-not-valid|invalid-api-key/.test(msg))
-    return 'The apiKey in js/config.js is not valid. Copy the config again from Project settings → Your apps.';
-  if (/Database URL|databaseURL/i.test(msg))
-    return 'databaseURL is missing from js/config.js. Copy it from the Realtime Database page in the Firebase console.';
-  if (/PERMISSION_DENIED|permission_denied/i.test(msg))
-    return 'The database refused access. Paste database.rules.json into Realtime Database → Rules and publish.';
-  if (/Failed to fetch|NetworkError|Load failed|dynamically imported/i.test(msg))
-    return 'Could not download the Firebase library. Check the internet connection.';
+export function friendlyError(e) {
+  const msg = String(e?.message || e);
+  if (/admin-restricted|operation-not-allowed/i.test(msg))
+    return 'Anonymous sign-in is switched off. In Firebase: Authentication → Sign-in method → Anonymous → Enable.';
+  if (/api-key-not-valid|invalid-api-key/i.test(msg)) return 'The Firebase apiKey in js/config.js is not valid.';
+  if (/unauthorized-domain|requests-from-referer/i.test(msg))
+    return 'This site is not authorised in Firebase. Add its domain under Authentication → Settings → Authorized domains.';
+  if (/Database URL|databaseURL/i.test(msg)) return 'databaseURL is missing from js/config.js.';
+  if (/PERMISSION_DENIED|permission_denied/i.test(msg)) return 'The database refused access. Publish database.rules.json in Realtime Database → Rules.';
+  if (/Failed to fetch|NetworkError|Load failed|dynamically imported/i.test(msg)) return 'No connection. Check the internet and try again.';
   return msg;
 }
 
-// ───────────────────────────────── Firebase ─────────────────────────────────
+const TS = { '.sv': 'timestamp' };
 
+// ───────────────────────────── Firebase ─────────────────────────────
 class FirebaseNet {
   static async create() {
     const base = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/`;
-    const [appMod, authMod, dbMod] = await Promise.all([
+    const [A, U, D] = await Promise.all([
       import(base + 'firebase-app.js'),
       import(base + 'firebase-auth.js'),
       import(base + 'firebase-database.js'),
     ]);
-    const app = appMod.initializeApp(FIREBASE_CONFIG);
-    const auth = authMod.getAuth(app);
-    // Wait for the saved sign-in to load so a returning player keeps the same ID
-    // (and their seat in any game in progress).
-    if (typeof auth.authStateReady === 'function') await auth.authStateReady();
-    else await new Promise((resolve) => { const off = authMod.onAuthStateChanged(auth, () => { off(); resolve(); }); });
-    const user = auth.currentUser || (await authMod.signInAnonymously(auth)).user;
-    const db = dbMod.getDatabase(app);
-    const net = new FirebaseNet(dbMod, db, user.uid);
-    dbMod.onValue(dbMod.ref(db, '.info/serverTimeOffset'), (s) => { net.offset = s.val() || 0; });
-    dbMod.onValue(dbMod.ref(db, '.info/connected'), (s) => {
+    // ?as=2 gives a second identity on the same device, for testing.
+    const name = params.get('as') ? 'player-' + params.get('as') : undefined;
+    const app = name ? A.initializeApp(FIREBASE_CONFIG, name) : A.initializeApp(FIREBASE_CONFIG);
+    const auth = U.getAuth(app);
+    const cred = await U.signInAnonymously(auth);
+    const net = new FirebaseNet(D, D.getDatabase(app), cred.user.uid);
+    D.onValue(D.ref(net.db, '.info/serverTimeOffset'), (s) => { net.offset = s.val() || 0; });
+    D.onValue(D.ref(net.db, '.info/connected'), (s) => {
       net.connected = !!s.val();
-      for (const cb of net.connCbs) cb(net.connected);
+      net.connCbs.forEach((f) => f(net.connected));
+      if (net.connected) net.presences.forEach((p) => net._arm(p));
     });
     return net;
   }
-
-  constructor(m, db, uid) {
-    this.kind = 'online';
-    this.m = m; this.db = db; this.uid = uid;
-    this.offset = 0; this.connected = true; this.connCbs = new Set();
+  constructor(D, db, uid) {
+    Object.assign(this, { D, db, uid, mode: 'online', offset: 0, connected: false, connCbs: new Set(), presences: new Set() });
   }
-
-  ref(p) { return this.m.ref(this.db, p); }
-  async get(p) { return (await this.m.get(this.ref(p))).val(); }
-  set(p, v) { return this.m.set(this.ref(p), v); }
-  update(p, v) { return this.m.update(this.ref(p), v); }
-  remove(p) { return this.m.remove(this.ref(p)); }
-  async push(p, v) { const r = this.m.push(this.ref(p)); await this.m.set(r, v); return r.key; }
-
-  on(p, cb, opts = {}) {
-    let q = this.ref(p);
-    if (opts.limitToLast) q = this.m.query(q, this.m.limitToLast(opts.limitToLast));
-    return this.m.onValue(q, (s) => cb(s.val()), (err) => console.error('listen failed', p, err));
+  now() { return Date.now() + this.offset; }
+  ts() { return this.D.serverTimestamp(); }
+  r(p) { return this.D.ref(this.db, p); }
+  sub(path, cb, { limit } = {}) {
+    const q = limit ? this.D.query(this.r(path), this.D.limitToLast(limit)) : this.r(path);
+    return this.D.onValue(q, (snap) => cb(snap.val()), (err) => console.warn('sub', path, err));
   }
-
-  async tx(p, fn) {
-    const res = await this.m.runTransaction(this.ref(p), fn);
-    return { committed: res.committed, val: res.snapshot.val() };
+  async get(path) { return (await this.D.get(this.r(path))).val(); }
+  set(path, v) { return this.D.set(this.r(path), v); }
+  update(path, v) { return this.D.update(this.r(path), v); }
+  push(path, v) { return this.D.push(this.r(path), v); }
+  remove(path) { return this.D.remove(this.r(path)); }
+  async tx(path, fn) {
+    const res = await this.D.runTransaction(this.r(path), (cur) => {
+      if (cur === null) return null; // cache not warm yet: Firebase retries with the server value
+      return fn(cur);
+    }, { applyLocally: false });
+    return { committed: res.committed, value: res.snapshot.val() };
   }
-
-  presence(p) {
-    const r = this.ref(p);
-    const stop = this.m.onValue(this.ref('.info/connected'), (s) => {
-      if (!s.val()) return;
-      this.m.onDisconnect(r).set(false).then(() => this.m.set(r, true)).catch(() => {});
-    });
-    return () => { stop(); this.m.onDisconnect(r).cancel().catch(() => {}); };
+  onConn(cb) { this.connCbs.add(cb); cb(this.connected); return () => this.connCbs.delete(cb); }
+  // Marks <path>/online true while connected, false when the connection drops.
+  presence(path) {
+    const p = { path };
+    this.presences.add(p);
+    if (this.connected) this._arm(p);
+    return () => { this.presences.delete(p); this.D.onDisconnect(this.r(path + '/online')).cancel(); };
   }
-
-  now() { return Date.now() + (this.offset || 0); }
-  onConnection(cb) { this.connCbs.add(cb); return () => this.connCbs.delete(cb); }
+  _arm(p) {
+    this.D.onDisconnect(this.r(p.path)).update({ online: false, seen: this.ts() });
+    this.update(p.path, { online: true, seen: this.ts() }).catch(() => {});
+  }
 }
 
-// ───────────────────────────────── Local (demo) ─────────────────────────────
-
-const LOCAL_KEY = 'gn_local_db_v1';
-
-class LocalNet {
-  static create() {
-    let uid = sessionStorage.getItem('gn_local_uid');
-    if (!uid) {
-      uid = 'u' + Math.random().toString(36).slice(2, 10);
-      sessionStorage.setItem('gn_local_uid', uid);
-    }
-    return new LocalNet(uid);
+// ───────────────────────────── Demo (one device) ─────────────────────────────
+const KEY = 'gn-demo-db';
+function getAt(o, path) {
+  for (const k of path.split('/').filter(Boolean)) { if (o == null || typeof o !== 'object') return null; o = o[k]; }
+  return o === undefined ? null : o;
+}
+function setAt(root, path, v) {
+  const ks = path.split('/').filter(Boolean);
+  let o = root;
+  for (let i = 0; i < ks.length - 1; i++) { if (typeof o[ks[i]] !== 'object' || o[ks[i]] === null) o[ks[i]] = {}; o = o[ks[i]]; }
+  if (v === null || v === undefined) delete o[ks[ks.length - 1]]; else o[ks[ks.length - 1]] = v;
+}
+function stamp(v) {
+  if (v && typeof v === 'object') {
+    if (v['.sv'] === 'timestamp') return Date.now();
+    const o = Array.isArray(v) ? [] : {};
+    for (const [k, x] of Object.entries(v)) { const y = stamp(x); if (y !== null && y !== undefined) o[k] = y; }
+    return o;
   }
+  return v;
+}
 
-  constructor(uid) {
-    this.kind = 'demo';
+class DemoNet {
+  constructor() {
+    this.mode = 'demo';
+    let uid = sessionStorage.getItem('gn-demo-uid');
+    if (!uid) { uid = 'demo-' + Math.random().toString(36).slice(2, 9); sessionStorage.setItem('gn-demo-uid', uid); }
     this.uid = uid;
+    this.subs = new Set();
     this.connected = true;
-    this.listeners = new Set();
-    this.bc = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('gn_local') : null;
-    if (this.bc) this.bc.onmessage = () => this._fireSoon();
-    addEventListener('storage', (e) => { if (e.key === LOCAL_KEY) this._fireSoon(); });
-    this._pending = false;
+    this.presences = new Set();
+    addEventListener('storage', (e) => { if (e.key === KEY) this._notify(); });
+    addEventListener('pagehide', () => this.presences.forEach((p) => this._write(p + '/online', false)));
+    setInterval(() => this.presences.forEach((p) => this._write(p + '/seen', Date.now())), 15000);
   }
-
-  _load() {
-    try { return JSON.parse(localStorage.getItem(LOCAL_KEY)) || {}; } catch { return {}; }
-  }
-  _save(db) {
-    localStorage.setItem(LOCAL_KEY, JSON.stringify(db));
-    if (this.bc) this.bc.postMessage(1);
-    this._fireSoon();
-  }
-  static _split(p) { return String(p).split('/').filter(Boolean); }
-  static _get(db, p) {
-    let cur = db;
-    for (const k of LocalNet._split(p)) { if (cur == null || typeof cur !== 'object') return null; cur = cur[k]; }
-    return cur === undefined ? null : cur;
-  }
-  static _set(db, p, val) {
-    const keys = LocalNet._split(p);
-    if (!keys.length) return val ?? {};
-    const stack = [];
-    let cur = db;
-    for (let i = 0; i < keys.length - 1; i++) {
-      if (cur[keys[i]] == null || typeof cur[keys[i]] !== 'object') cur[keys[i]] = {};
-      stack.push([cur, keys[i]]);
-      cur = cur[keys[i]];
-    }
-    const last = keys[keys.length - 1];
-    if (val === null || val === undefined) delete cur[last];
-    else cur[last] = JSON.parse(JSON.stringify(val));
-    // prune empty parents, like Firebase does
-    for (let i = stack.length - 1; i >= 0; i--) {
-      const [parent, key] = stack[i];
-      if (parent[key] && typeof parent[key] === 'object' && !Object.keys(parent[key]).length) delete parent[key];
-    }
-    return db;
-  }
-
-  _fireSoon() {
-    if (this._pending) return;
-    this._pending = true;
-    setTimeout(() => { this._pending = false; this._fire(); }, 0);
-  }
-  _fire() {
+  _load() { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } }
+  _save(db) { localStorage.setItem(KEY, JSON.stringify(db)); this._notify(); }
+  _write(path, v) { const db = this._load(); setAt(db, path, stamp(v)); this._save(db); }
+  _notify() {
     const db = this._load();
-    for (const l of this.listeners) this._deliver(l, db);
-  }
-  _deliver(l, db) {
-    let v = LocalNet._get(db, l.path);
-    if (v && l.limit && typeof v === 'object') {
-      const keys = Object.keys(v).sort().slice(-l.limit);
-      v = Object.fromEntries(keys.map((k) => [k, v[k]]));
+    for (const s of this.subs) {
+      let v = getAt(db, s.path);
+      if (s.limit && v && typeof v === 'object') v = Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1)).slice(-s.limit));
+      const j = JSON.stringify(v);
+      if (j !== s.last) { s.last = j; s.cb(v === null ? null : JSON.parse(j)); }
     }
-    const s = JSON.stringify(v ?? null);
-    if (s === l.last) return;
-    l.last = s;
-    try { l.cb(v == null ? null : JSON.parse(s)); } catch (e) { console.error(e); }
-  }
-
-  async get(p) { const v = LocalNet._get(this._load(), p); return v == null ? null : JSON.parse(JSON.stringify(v)); }
-  async set(p, v) { this._save(LocalNet._set(this._load(), p, v)); }
-  async update(p, obj) {
-    let db = this._load();
-    for (const [k, v] of Object.entries(obj)) db = LocalNet._set(db, `${p}/${k}`, v);
-    this._save(db);
-  }
-  async remove(p) { this._save(LocalNet._set(this._load(), p, null)); }
-  async push(p, v) {
-    const key = Date.now().toString(36).padStart(10, '0') + Math.random().toString(36).slice(2, 8);
-    await this.set(`${p}/${key}`, v);
-    return key;
-  }
-  on(p, cb, opts = {}) {
-    const l = { path: p, cb, limit: opts.limitToLast || 0, last: undefined };
-    this.listeners.add(l);
-    setTimeout(() => { if (this.listeners.has(l)) this._deliver(l, this._load()); }, 0);
-    return () => this.listeners.delete(l);
-  }
-  async tx(p, fn) {
-    const db = this._load();
-    const cur = LocalNet._get(db, p);
-    const next = fn(cur == null ? null : JSON.parse(JSON.stringify(cur)));
-    if (next === undefined) return { committed: false, val: cur };
-    this._save(LocalNet._set(db, p, next));
-    return { committed: true, val: next };
-  }
-  presence(p) {
-    this.set(p, true);
-    const off = () => { this.set(p, false); };
-    addEventListener('pagehide', off);
-    return () => removeEventListener('pagehide', off);
   }
   now() { return Date.now(); }
-  onConnection() { return () => {}; }
+  ts() { return TS; }
+  sub(path, cb, { limit } = {}) {
+    const s = { path, cb, limit, last: undefined };
+    this.subs.add(s);
+    queueMicrotask(() => this._notify());
+    return () => this.subs.delete(s);
+  }
+  async get(path) { return getAt(this._load(), path); }
+  async set(path, v) { this._write(path, v); }
+  async update(path, obj) {
+    const db = this._load();
+    for (const [k, v] of Object.entries(obj)) setAt(db, path + '/' + k, stamp(v));
+    this._save(db);
+  }
+  async push(path, v) {
+    const id = Date.now().toString(36).padStart(9, '0') + Math.random().toString(36).slice(2, 7);
+    this._write(path + '/' + id, v);
+    return { key: id };
+  }
+  async remove(path) { this._write(path, null); }
+  async tx(path, fn) {
+    const db = this._load();
+    const cur = getAt(db, path);
+    const nxt = fn(cur === null ? null : JSON.parse(JSON.stringify(cur)));
+    if (nxt === undefined) return { committed: false, value: cur };
+    setAt(db, path, stamp(nxt));
+    this._save(db);
+    return { committed: true, value: nxt };
+  }
+  onConn(cb) { cb(true); return () => {}; }
+  presence(path) {
+    this.presences.add(path);
+    this.update(path, { online: true, seen: Date.now() });
+    return () => this.presences.delete(path);
+  }
 }
-
-export { FirebaseNet, LocalNet };
